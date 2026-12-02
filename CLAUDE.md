@@ -1,0 +1,52 @@
+# nero-teleop — Claude 작업 맥락
+
+AgileX Nero 7-DoF 팔을 SpaceMouse로 텔레옵하고, IMU 수평 유지 + AprilTag 카메라 정렬로
+픽앤플레이스를 가르치고 재생하는 스택. 사용자는 하드웨어 앞에서 직접 테스트하며 한국어(반말)로 대화함.
+답은 짧게, 실행 명령을 바로 쓸 수 있게.
+
+## 하드웨어
+- 팔: AgileX Nero 7-DoF, fw 1.12, `can0` (gs_usb, 1 Mbit/s). 드라이버 pyAgxArm, FK/IK는 `arm_models.MdhModel("nero")` (nero-control 저장소 불필요).
+  Piper 계열(`--arm piper*`)도 같은 코드로 돌아감.
+- IMU: WT901C, `--imu auto`로 스캔 (보통 `/dev/ttyUSB1`, 200 Hz). 툴에 옆으로 장착 → `k` 마운트 위저드로 `R_tool_imu` 추정.
+- 카메라: Intel D405 + AprilTag (15/24/32 mm 검은 변 자동 구분). 외부파라미터는 `c` 위저드.
+- 그리퍼: XL430/XM430 on OpenRB-150, `/dev/serial/by-id/*ROBOTIS*`. `/dev/ttyACM0`은 아두이노(우노/메가)라 거부함.
+- 입력: 3Dconnexion SpaceMouse (pyspacemouse, hidraw udev 규칙).
+- 파이썬: `~/venv` (저장소의 `.venv` 심링크). `python3` 대신 `~/venv/bin/python`.
+
+## 실행
+```bash
+bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liquid --speed 40 --imu auto --imu-loop
+bash tools/start.sh --no-imu-loop                  # IMU 모니터만
+bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
+~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
+~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python tests/test_piper_offline.py            # 코드 바꾼 뒤 항상
+```
+픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
+티칭: `h`(픽 hover 저장+녹화) → 이동 → `w`(중간점) → 이동 → `j`(플레이스) → 되돌아가 `w`.
+
+## 레이아웃
+- `src/teleop/spacemouse_teleop.py` — 메인 루프, 키 처리, `TeleopConfig`, 레벨링 HOLD/RELEASE, 스테이션 복귀·재생.
+- `src/teleop/nero_stream.py` — 100 Hz move_j 스트리머, `FakeRobot`(드라이런).
+- `src/teleop/arm_models.py` — MDH FK/IK, `connect_nero`. `wt901c.py` IMU, `xl430_adapter.py` 그리퍼, `setup_store.py` 설정 JSON.
+- `src/demo/stations.py` — 스테이션/경로 저장·로드(`load_path_any`, `trim_path_to_start`). `visual_align.py` 태그 정렬·`servo_descend`. `run_demo.py` 레시피 러너.
+- `src/data/nero_setup.json` — 캘리브레이션(IMU 기준, 마운트, 카메라 외부파라미터, 마우스 매핑) + history. 손으로 고치지 말 것.
+- `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
+- `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.
+
+## 설계 원칙 (사용자 결정, 되돌리지 말 것)
+- IMU 실시간 루프는 기본 ON. 단 스테이션 복귀·태그 정렬·`d`·`g`·`u` 구간은 HELD (카메라 보정만), `u` 후 또는 hover에서 4 cm 벗어나면 자동 resume.
+- 모델 기반 관절 보정(sag/backlash 피드포워드)은 **금지** — 2026-12-01에 시도 후 제거함. 수평이 안 맞으면 체크포인트(`TeleopConfig.imu_cp_*`)나 루프 이득을 조정.
+- 토크 기반 충돌 감지 없음(cutoff 무용). 시작 시 IMU 재캘리브레이션 없음 — `i`로 저장한 기준을 그대로 씀.
+- 스테이션 복귀는 가르친 hover로 바로 가서 정렬 (`--pre-back/--pre-up` 기본 0). 플레이스→픽도 저장 경로를 역순 재생, 가장 가까운 경로점부터 시작.
+- 속도: `d` 하강 15 mm/s(카메라 가이드 10), `u` 상승 25 mm/s, 레벨링 0.4 rad/s, IMU 보정 1.5°/s. 바꿀 땐 사용자 요청만.
+- 관절 영점이 틀어지면 FK/IMU/카메라가 서로 어긋남 → 코드 의심 전에 AgileX 웹 UI로 영점 확인(2026-12-01 j4/j5 사례).
+
+## 데이터 위생
+- 드라이런·테스트는 반드시 `--setup <스크래치 사본>`으로 — 실제 `nero_setup.json`을 오염시키지 않기.
+- 드라이런이 `src/data/logs/`에 남긴 로그는 삭제하고 `teleop_latest.log` 심링크를 마지막 실전 로그로 되돌림.
+- 코드 삭제 전 백업은 `backup/`(git 제외). 큰 롤백은 tar.gz로.
+
+## Git / GitHub
+- 원격: https://github.com/jjsoh01/nero-teleop (private, `main`). `gh`는 `~/.local/bin/gh`(루트 없이 설치, 계정 jjsoh01).
+- `sudo`는 이 세션에서 비밀번호를 못 받음 → 패키지는 유저 영역에 설치.
+- 커밋은 사용자가 "올려/반영해"라고 할 때만. 메시지 영어, 끝에 `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>`.
