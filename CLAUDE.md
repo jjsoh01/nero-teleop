@@ -47,6 +47,6 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - 코드 삭제 전 백업은 `backup/`(git 제외). 큰 롤백은 tar.gz로.
 
 ## Git / GitHub
-- 원격: https://github.com/jjsoh01/nero-teleop (private, `main`). `gh`는 `~/.local/bin/gh`(루트 없이 설치, 계정 jjsoh01).
+- 원격: https://github.com/jjsoh01/nero-teleop (public, `main`). `gh`는 `~/.local/bin/gh`(루트 없이 설치, 계정 jjsoh01).
 - `sudo`는 이 세션에서 비밀번호를 못 받음 → 패키지는 유저 영역에 설치.
 - 커밋은 사용자가 "올려/반영해"라고 할 때만. 메시지 영어, 끝에 `Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>`.
