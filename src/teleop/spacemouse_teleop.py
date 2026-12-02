@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SpaceMouse teleop for the Nero / Piper over direct CAN — a 100 Hz streaming
+"""SpaceMouse teleop for the AgileX Nero over direct CAN — a 100 Hz streaming
 loop with IMU leveling, tool-camera station teaching and dataset recording.
---arm piper switches kinematics, defaults (piper_setup.json) and connection;
-everything else is identical.
 
 One process: read the SpaceMouse → integrate a TCP target → IK → stream
 `move_j` (NeroStreamer). No ROS, no MoveIt.
@@ -18,7 +16,7 @@ Why this is smooth where the keyboard jog was not
 
 Frames
     * world up = setup file "up" (default base +X, the sideways-mounted Nero); --up to change
-      (table-mounted Nero / Piper: base +Z, i.e. --up 0 0 1)
+      (table-mounted Nero: base +Z, i.e. --up 0 0 1)
     * SpaceMouse read in the ROS convention (x fwd, y left, z up). M_TOOL_FROM_MOUSE
       maps those onto TCP axes: pushing the puck moves the TCP along ITS OWN
       axes, "forward" follows the gripper when it yaws. --calib prints the map.
@@ -53,8 +51,6 @@ Run
     python src/teleop/spacemouse_teleop.py --dry-run               # no arm, real mouse
     python src/teleop/spacemouse_teleop.py --dry-run --synthetic-mouse --seconds 5
     python src/teleop/spacemouse_teleop.py --calib                 # puck axes
-    python src/teleop/spacemouse_teleop.py --arm piper --can can0 --v-lin 0.05   # Piper
-    python src/teleop/spacemouse_teleop.py --arm piper --dry-run
 
 SAFETY: the arm moves as soon as the puck is touched. Start with --v-lin 0.05.
 """
@@ -286,7 +282,7 @@ class Recorder:
 
 # ---- gripper -----------------------------------------------------------------
 class Gripper:
-    """AgxGripper through pyAgxArm (Nero and Piper). Width mode; the full-open
+    """AgxGripper through pyAgxArm. Width mode; the full-open
     width comes from the teaching-pendant parameter when it is set."""
 
     DEFAULT_MAX_WIDTH_M = 0.07
@@ -1598,8 +1594,6 @@ def calib_mouse(mouse, cfg):
 
 
 def connect_real(can, fw, speed_percent, stream, arm="nero"):
-    if arm != "nero":
-        return arm_models.connect_piper(can, fw, arm, speed_percent, stream)
     if arm_models.nero_control_available():
         # nero-control repo present: its connect / enable helpers (firmware detection, LEADER check)
         import connect_check as cc  # noqa: WPS433
@@ -1625,9 +1619,9 @@ def connect_real(can, fw, speed_percent, stream, arm="nero"):
 
 def _parse():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--arm", default="nero", choices=["nero", "piper", "piper_h", "piper_l", "piper_x"])
+    ap.add_argument("--arm", default="nero", choices=["nero"])
     ap.add_argument("--can", default="can0")
-    ap.add_argument("--fw", default="auto", help="nero: auto/v112/…; piper: default/v183/v188/v189")
+    ap.add_argument("--fw", default="auto", help="firmware: auto / v111 / v112 / v120 / v121")
     ap.add_argument("--dry-run", action="store_true", help="no arm: simulated follower in this process")
     ap.add_argument("--sim", action="store_true", help="drive the Isaac Sim arm via tools/isaac_nero_bridge.py (UDP)")
     ap.add_argument("--sim-port", type=int, default=5800)
@@ -1796,10 +1790,8 @@ def main():
     if a.dry_run:
         if a.q0 is not None:
             q0 = np.array(a.q0)
-        elif a.arm == "nero":
-            q0 = np.array([0.0, -1.2, 0.0, 1.6, 0.0, 0.3, 0.0])
         else:
-            q0 = np.array([0.0, 1.635, -0.765, 0.0, 0.787, 0.0])     # Piper: tool down, 25 cm ahead, 15 cm up
+            q0 = np.array([0.0, -1.2, 0.0, 1.6, 0.0, 0.3, 0.0])
         robot = FakeRobot(q0)
         print("[teleop] DRY RUN — no arm connected (real puck / IMU / camera are still used if given)")
     elif a.sim:

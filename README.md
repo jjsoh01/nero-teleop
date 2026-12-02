@@ -1,4 +1,4 @@
-# Nero / Piper: SpaceMouse teleop · IMU leveling · camera-aligned pick & place
+# Nero: SpaceMouse teleop · IMU leveling · camera-aligned pick & place
 
 ## Nero stand-alone (no nero-control repo) — 2026-11-24
 
@@ -155,6 +155,17 @@ python src/xl430_gripper.py setcal --open-mm 60          # 캘리퍼로 잰 완�
 bash tools/start.sh --camera --view --xl430              # 텔레옵에 그리퍼 합치기 (--xl430 /dev/ttyACM1 로 포트 지정 가능)
 #  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %)   [ / ] : 간격 -5 / +5 mm
 #  HUD: "gripper gap 31.2 mm  load +3%  GRASPED"
+
+**레일 (아두이노 Uno, 포토센서 3개)** — 아두이노 IDE 시리얼 모니터는 닫아 두세요(포트 독점).
+```bash
+python tools/rail.py status          # 센서 3개 상태 / 위치 / 정지 여부
+python tools/rail.py sw2             # 센서 2까지 이동 (sw1 = 위 끝, sw3 = 아래 끝)
+python tools/rail.py u 10            # 위로 10 초   (d 10 = 아래로 10 초)
+python tools/rail.py u sw2           # 센서 2 까지 위로 (d sw2 = 아래로)
+python tools/rail.py stop            # 정지
+python tools/rail.py                 # 대화형: 포트를 계속 잡아 두어 명령마다 Uno 가 리셋되지 않음
+```
+포트는 `/dev/serial/by-id/usb-Arduino*`(보통 `/dev/ttyACM0`), 9600 baud, 줄 단위 명령. 포트를 열면 Uno 가 리셋되어 2 초쯤 배너를 찍습니다.
 python src/demo/run_demo.py --recipe ... --xl430          # 레시피의 gripper open/close 스텝도 XL430 으로
 ```
 그리퍼 명령은 별도 스레드에서 돌아 팔 스트리밍(100 Hz)을 막지 않습니다. 캘리브레이션 파일은 `src/gripper_cal.json`.
@@ -168,21 +179,6 @@ python src/demo/run_demo.py --recipe ... --xl430          # 레시피의 gripper
 * joint 6 가동범위가 -42°…+50° 로 좁습니다. 한계 근처(`nero_check.py`가 경고)에서 시작하면 IK 거절이 잦으니 손으로 중간쯤 옮기고 시작.
 * 그리퍼 `--gripper`, 웨이포인트 `p` 는 nero-control 없이도 동작(pyAgxArm AgxGripper / plain JSON).
 
-**Piper first?** Everything below takes `--arm piper` (kinematics from pyAgxArm's
-own MDH table, `src/data/piper_setup.json` defaults, same pyAgxArm API):
-```bash
-sudo bash .venv/lib/python3.10/site-packages/pyAgxArm/scripts/linux/can_activate.sh can0 1000000
-python src/teleop/spacemouse_teleop.py --arm piper --dry-run                       # no arm
-python src/teleop/spacemouse_teleop.py --arm piper --can can0 --v-lin 0.05 --v-ang 0.3
-python src/teleop/spacemouse_teleop.py --arm piper --can can0 --imu /dev/ttyUSB0 --camera --gripper
-python src/demo/run_demo.py --arm piper --recipe src/data/recipes/rack_1_to_10.json --dry-run
-python3 tests/test_piper_offline.py
-```
-Piper notes: base +Z is up (set in piper_setup.json), the tool-down flange has
-joint 6 at 0 with x pointing back toward the base; joint 6 cannot reach ±180°, so
-yaw the tool with the puck's twist and let the mapping wizard (`m`) fix the puck
-axes. `--fw default|v183|v188|v189`. The Nero code path is unchanged.
-
 Drop `src/teleop/`, `src/demo/`, `src/data/recipes/`, `tests/` and `tools/` into
 `nero-control/`. Everything talks to the arm directly through pyAgxArm and
 streams `move_j` at 100 Hz — no ROS / MoveIt / mock ros2_control. **Nothing in
@@ -192,7 +188,7 @@ the code needs editing**: every hardware-specific number lives in
 ```
 src/teleop/nero_stream.py        NeroStreamer: TCP target → IK → guards → move_j stream;
                                  move_line / move_tool / goto_joints / hold; FakeRobot (with backlash)
-src/teleop/arm_models.py         kinematics: Nero (URDF, unchanged) · Piper/H/L/X (MDH = pyAgxArm's fk) + DLS IK
+src/teleop/arm_models.py         kinematics: Nero (URDF when nero-control is present, else MDH = pyAgxArm's fk) + DLS IK
 src/teleop/wt901c.py             WT901C reader thread, register config, ImuLevel, LevelController, FakeIMU
 src/teleop/calib_wizards.py      mouse map · camera extrinsic · IMU mount · IMU level reference
 src/teleop/setup_store.py        the one JSON (nero_setup.json)

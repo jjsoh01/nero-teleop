@@ -346,7 +346,7 @@ def build_fake_world(streamer_cfg, station_names, joint_offset, T_tool_cam, T_up
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--recipe", required=True)
-    ap.add_argument("--arm", default="nero", choices=["nero", "piper", "piper_h", "piper_l", "piper_x"])
+    ap.add_argument("--arm", default="nero", choices=["nero"])
     ap.add_argument("--can", default="can0")
     ap.add_argument("--fw", default="auto")
     ap.add_argument("--dry-run", action="store_true", help="fake arm/camera/IMU in this process")

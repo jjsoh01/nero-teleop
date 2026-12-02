@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Arm kinematics behind the streamer, so the same stack drives the Nero (7)
-and the Piper (6).
+"""Arm kinematics behind the streamer for the Nero (7-DoF).
 
-    model = get_model("piper")            # or "nero", "piper_h", "piper_l", "piper_x"
+    model = get_model("nero")
     R, p  = model.fk_tcp(q, R_t, t_t)
     q, pos_err, ang_err = model.ik(q0, p, R, R_t, t_t)
 
@@ -31,30 +30,6 @@ _SRC = os.path.dirname(_HERE)
 
 # (d, a, alpha, theta_offset) per joint — identical to pyAgxArm's presets
 MDH_PRESET = {
-    "piper": ((0.123, 0.0, 0.0, 0.0),
-              (0.0, 0.0, -math.pi / 2, -3.0058060377846343),
-              (0.0, 0.28503, 0.0, -1.793849405199772),
-              (0.25075, -0.02198, math.pi / 2, 0.0),
-              (0.0, 0.0, -math.pi / 2, 0.0),
-              (0.091, 0.0, math.pi / 2, 0.0)),
-    "piper_h": ((0.123, 0.0, 0.0, 0.0),
-                (0.0, 0.0, -math.pi / 2, -3.0058060377846343),
-                (0.0, 0.28503, 0.0, -1.793849405199772),
-                (0.25575, -0.02198, math.pi / 2, 0.0),
-                (0.0, 0.0, -math.pi / 2, 0.0),
-                (0.0963, 0.0, math.pi / 2, 0.0)),
-    "piper_l": ((0.123, 0.0, 0.0, 0.0),
-                (0.0, 0.0, -math.pi / 2, -3.0058060377846343),
-                (0.0, 0.33823, 0.0, -1.793849405199772),
-                (0.32075, -0.02301, math.pi / 2, 0.0),
-                (0.0, 0.0, -math.pi / 2, 0.0),
-                (0.091, 0.0, math.pi / 2, 0.0)),
-    "piper_x": ((0.123, 0.0, 0.0, math.pi),
-                (0.0, 0.0, math.pi / 2, 0.13578661580515886),
-                (0.0, 0.28503, 0.0, 2.8380798966679794),
-                (0.0, 0.27364, 0.0, 0.08063421144213803),
-                (0.0, 0.07466, -math.pi / 2, math.pi / 2),
-                (0.03526, 0.0, math.pi / 2, 0.0)),
     # Nero 7-DoF — pyAgxArm ROBOT_MDH_PRESET["nero"]; flange pose matches robot.fk() / get_flange_pose()
     "nero": ((0.138, 0.0, 0.0, 0.0),
              (0.0, 0.0, math.pi / 2, math.pi),
@@ -64,13 +39,8 @@ MDH_PRESET = {
              (0.0, 0.0, math.pi / 2, math.pi / 2),
              (0.0235, 0.0, math.pi / 2, 0.0)),
 }
-# rad, from pyAgxArm's default config (piper); the variants share them unless you know better
-JOINT_LIMITS = {
-    "piper": np.array([[-2.617994, 2.617994], [0.0, 3.141593], [-2.967060, 0.0],
-                       [-1.745330, 1.745330], [-1.221730, 1.221730], [-2.094396, 2.094396]]),
-}
-JOINT_LIMITS["piper_h"] = JOINT_LIMITS["piper_l"] = JOINT_LIMITS["piper_x"] = JOINT_LIMITS["piper"]
 # rad, pyAgxArm ROBOT_JOINT_LIMIT_PRESET_RAD["nero"] (±155, ±100, ±158, -58..123, ±158, -42..50, ±90 deg)
+JOINT_LIMITS = {}
 JOINT_LIMITS["nero"] = np.array([[-2.705261, 2.705261], [-1.745330, 1.745330], [-2.757621, 2.757621],
                                  [-1.012291, 2.146755], [-2.757621, 2.757621], [-0.733039, 0.872665],
                                  [-1.570797, 1.570797]])
@@ -247,15 +217,14 @@ def nero_control_available():
 def get_model(arm):
     """Nero: the repo's URDF model when nero-control is dropped in next to src/,
     otherwise the MDH model built from pyAgxArm's own table (same flange frame as
-    the controller's fk / get_flange_pose). Piper family: always MDH."""
+    the controller's fk / get_flange_pose)."""
     arm = (arm or "nero").lower()
-    if arm == "nero":
-        return NeroUrdfModel() if nero_control_available() else MdhModel("nero")
-    return MdhModel(arm)
+    if arm != "nero":
+        raise KeyError(f"unknown arm {arm!r}; this stack drives the Nero only")
+    return NeroUrdfModel() if nero_control_available() else MdhModel("nero")
 
 
 # ----------------------------------------------------------------------------
-PIPER_FW = {"default": "DEFAULT", "v183": "V183", "v188": "V188", "v189": "V189"}
 NERO_FW = {"default": "DEFAULT", "v111": "V111", "v112": "V112", "v120": "V120", "v121": "V121"}
 
 # pyAgxArm Nero ctrl_mode codes (get_arm_status().msg.ctrl_mode)
@@ -411,32 +380,3 @@ def nero_enable(robot, speed_percent=100, stream="move_j", log=print):
         f"{np.round(np.degrees(ja.msg), 1) if ja is not None else '?'} deg, stream={stream}")
     return robot
 
-
-def connect_piper(can="can0", fw="default", arm="piper", speed_percent=100, stream="move_j", log=print):
-    """pyAgxArm Piper driver, enabled, speed set, motion mode fixed."""
-    from pyAgxArm import create_agx_arm_config, AgxArmFactory, PiperFW  # noqa: WPS433
-    cfg = create_agx_arm_config(robot=arm, firmeware_version=getattr(PiperFW, PIPER_FW.get(fw, "DEFAULT")),
-                                interface="socketcan", channel=can)
-    robot = AgxArmFactory.create_arm(cfg)
-    robot.connect()
-    import time  # noqa: WPS433
-    time.sleep(0.5)
-    if not robot.is_ok():
-        raise SystemExit(f"{arm} on {can}: no CAN traffic (can_activate.sh? power? cable?)")
-    robot.enable()
-    t_end = time.monotonic() + 5.0
-    while time.monotonic() < t_end:
-        st = robot.get_joints_enable_status_list()
-        if st is not None and all(st.msg if hasattr(st, "msg") else st):
-            break
-        time.sleep(0.1)
-    robot.set_speed_percent(speed_percent)
-    try:
-        robot.set_motion_mode("js" if stream == "move_js" else "j")
-        robot.set_auto_set_motion_mode_enabled(False)
-    except Exception:  # noqa: BLE001
-        pass
-    ja = robot.get_joint_angles()
-    log(f"[{arm}] connected on {can}, fps {robot.get_fps()}, joints "
-        f"{np.round(np.degrees(ja.msg), 1) if ja is not None else '?'} deg, stream={stream}")
-    return robot

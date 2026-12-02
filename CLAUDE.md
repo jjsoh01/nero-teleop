@@ -6,11 +6,11 @@ AgileX Nero 7-DoF 팔을 SpaceMouse로 텔레옵하고, IMU 수평 유지 + Apri
 
 ## 하드웨어
 - 팔: AgileX Nero 7-DoF, fw 1.12, `can0` (gs_usb, 1 Mbit/s). 드라이버 pyAgxArm, FK/IK는 `arm_models.MdhModel("nero")` (nero-control 저장소 불필요).
-  Piper 계열(`--arm piper*`)도 같은 코드로 돌아감.
 - IMU: WT901C, `--imu auto`로 스캔 (보통 `/dev/ttyUSB1`, 200 Hz). 툴에 옆으로 장착 → `k` 마운트 위저드로 `R_tool_imu` 추정.
 - 카메라: Intel D405 + AprilTag (15/24/32 mm 검은 변 자동 구분). 외부파라미터는 `c` 위저드.
 - 그리퍼: XL430/XM430 on OpenRB-150, `/dev/serial/by-id/*ROBOTIS*`. `/dev/ttyACM0`은 아두이노(우노/메가)라 거부함.
 - 입력: 3Dconnexion SpaceMouse (pyspacemouse, hidraw udev 규칙).
+- 레일: 아두이노 Uno(`/dev/ttyACM0`, 9600 baud, 펌웨어 "레일 지휘 v4"), 명령 `?`/`m`/`sw1~3`/`u,<초>`/`d,<초>`/`u,swN`/`d,swN`/`s`. 포트 열면 Uno 리셋됨. `tools/rail.py`로 제어.
 - 파이썬: `~/venv` (저장소의 `.venv` 심링크). `python3` 대신 `~/venv/bin/python`.
 
 ## 실행
@@ -19,7 +19,7 @@ bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liq
 bash tools/start.sh --no-imu-loop                  # IMU 모니터만
 bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
 ~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
-~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python tests/test_piper_offline.py            # 코드 바꾼 뒤 항상
+~/venv/bin/python tests/test_nero_offline.py                                                           # 코드 바꾼 뒤 항상
 ```
 픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
 티칭: `h`(픽 hover 저장+녹화) → 이동 → `w`(중간점) → 이동 → `j`(플레이스) → 되돌아가 `w`.
@@ -31,6 +31,7 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - `src/demo/stations.py` — 스테이션/경로 저장·로드(`load_path_any`, `trim_path_to_start`). `visual_align.py` 태그 정렬·`servo_descend`. `run_demo.py` 레시피 러너.
 - `src/data/nero_setup.json` — 캘리브레이션(IMU 기준, 마운트, 카메라 외부파라미터, 마우스 매핑) + history. 손으로 고치지 말 것.
 - `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
+- `tools/rail.py` — 레일 CLI/대화형 (pyserial). 레일 처음 움직이는 테스트는 사용자가 옆에 있을 때.
 - `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.
 
 ## 설계 원칙 (사용자 결정, 되돌리지 말 것)

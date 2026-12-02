@@ -82,7 +82,7 @@ def test_fk_ik():
         q2, pe, ae = MODEL.ik(q + rng.normal(0, 0.05, 7), p, R, iters=60)
         worst = max(worst, pe * 1e3)
     print(f"FK/IK  round trip from a 3° perturbed start: worst {worst:.3f} mm")
-    assert worst < 1.0          # 7-DoF DLS from a 3° kick; piper test uses 0.5
+    assert worst < 1.0          # 7-DoF DLS from a 3° kick
 
 
 def test_teleop():

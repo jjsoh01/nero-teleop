@@ -45,16 +45,7 @@ DEFAULTS = {
     "tcp_rpy": [0.0, 0.0, 0.0],
     "history": [],
 }
-# Piper on a table, base +Z up, operator behind the base looking along +X; the
-# tool-down flange has x = base -x, y = base +y, z = base -z (joint 6 at 0).
-PIPER_DEFAULTS = dict(DEFAULTS, **{
-    "M_tool_from_mouse": [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],   # fwd=-x left=+y up=-z
-    "T_tool_cam": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.05],
-                   [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],                  # cam looks along tool +z (down)
-    "up": [0.0, 0.0, 1.0],
-})
-ARM_DEFAULTS = {"nero": DEFAULTS, "piper": PIPER_DEFAULTS, "piper_h": PIPER_DEFAULTS,
-                "piper_l": PIPER_DEFAULTS, "piper_x": PIPER_DEFAULTS}
+ARM_DEFAULTS = {"nero": DEFAULTS}
 
 
 class Setup:

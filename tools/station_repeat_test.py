@@ -119,8 +119,7 @@ def main():
         detect = cam.detect
         print("[repeat] DRY RUN: fake arm (hidden sag/backlash) + fake tag 7 at 12 cm")
     else:
-        robot = (arm_models.connect_nero(a.can, a.fw, a.speed) if a.arm == "nero"
-                 else arm_models.connect_piper(a.can, a.fw, a.arm, a.speed))
+        robot = arm_models.connect_nero(a.can, a.fw, a.speed)
         s = NeroStreamer(robot, scfg, model=model)
         d405 = vd.D405Camera()
         det = vd.TagDetector(d405.intrinsics(), tag_size_map)

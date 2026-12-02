@@ -2,9 +2,8 @@
 # -*- coding: utf-8 -*-
 """NeroStreamer — one place that turns a TCP target into a streamed `move_j`.
 
-Works for any arm with an arm_models model (Nero 7-DoF URDF model by default,
-Piper 6-DoF MDH model with model=get_model("piper")); the SDK API is the same
-pyAgxArm API for both.
+Works with any arm_models model (Nero 7-DoF: URDF model when nero-control is
+present, otherwise the MDH model) over the pyAgxArm API.
 
 Everything that moves the Nero from the PC goes through this class:
   * `track(p, R)`      one control cycle: warm-started DLS IK from the last
