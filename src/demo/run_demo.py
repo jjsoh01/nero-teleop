@@ -224,21 +224,21 @@ class Demo:
             self.log(f"[demo] align FAILED at {st.name}: {res.reason}")
         return res.ok
 
-    def approach(self, st, speed=0.015):
+    def approach(self, st, speed=0.01):
         if st.T_pre_grasp is None:
             self.log(f"[demo] {st.name} has no approach — skipping")
             return True
         if self.imu_mode == "checkpoint":
             self.level_checkpoint(f"before approaching {st.name}")
         if getattr(st, "anchors_grasp", None) and self.detect is not None:
-            r = va.servo_descend(self.s, self.detect, st, self.T_tool_cam, v=min(speed, 0.015), w=0.1, log=self.log)
+            r = va.servo_descend(self.s, self.detect, st, self.T_tool_cam, v=min(speed, 0.01), w=0.1, log=self.log)
             self.log(f"[demo] {st.name} camera-guided descent: {r['steps']} steps, blind {r['blind_mm']:.0f} mm, "
                      f"final {r['final_mm']:.2f} mm / {r['final_deg']:.2f}°" + ("" if r["ok"] else f" — {r['reason']}"))
             self.report.append(dict(step="approach", station=st.name, ok=r["ok"], final_mm=r["final_mm"], blind_mm=r["blind_mm"]))
             return r["ok"]
         return va.apply_relative(self.s, st.T_pre_grasp_np, v=speed, w=0.1)
 
-    def retreat(self, st, speed=0.025):
+    def retreat(self, st, speed=0.01):
         if st.T_pre_grasp is None:
             return True
         return va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=speed, w=0.15)

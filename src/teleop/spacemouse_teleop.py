@@ -108,7 +108,7 @@ T_TOOL_CAM_DEFAULT = np.array([[0.0, 0.0, 1.0, 0.00],
 class TeleopConfig:
     v_lin_max: float = 0.15
     v_ang_max: float = 0.6
-    a_lin_max: float = 0.6
+    a_lin_max: float = 0.8
     a_ang_max: float = 2.5
     fine_scale: float = 0.2
     deadband: float = 0.06
@@ -140,6 +140,11 @@ def _shape(u, deadband, expo):
 
 
 def _slew(v, v_des, a_max, dt):
+    """Rate-limit the commanded twist towards v_des — except on release: when the puck
+    reads zero the command drops to zero in the same cycle, so the TCP target stops
+    being integrated the moment the hand comes off (no coast-down)."""
+    if not np.any(v_des):
+        return np.zeros_like(v)
     return v + np.clip(v_des - v, -a_max * dt, a_max * dt)
 
 
@@ -1018,7 +1023,7 @@ class SpaceMouseTeleop:
         fwd = fwd - up * float(fwd @ up)                            # horizontal part of the tool forward axis
         fwd = fwd / np.linalg.norm(fwd) if np.linalg.norm(fwd) > 0.2 else np.zeros(3)
         p_hover = p_grasp + up * self.hover_m - fwd * self.hover_back_m
-        if not self.s.move_line(p_hover, R_grasp, v=0.03, w=0.2):
+        if not self.s.move_line(p_hover, R_grasp, v=0.01, w=0.1):
             self._wizard_end()
             self._sync_target()
             self._release_level("teach aborted")
@@ -1249,7 +1254,7 @@ class SpaceMouseTeleop:
                   f"final {r['final_mm']:.2f} mm / {r['final_deg']:.2f}° vs the taught view, attitude turned "
                   f"{r.get('turned_deg', 0):.2f}°  {'OK' if r['ok'] else 'FAIL: ' + r['reason']}")
             return
-        ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=0.015, w=0.1)
+        ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=0.01, w=0.1)
         self.s.hold(0.4)
         self._wizard_end()
         self._sync_target()
@@ -1265,7 +1270,7 @@ class SpaceMouseTeleop:
             return
         self._wizard_begin(f"LIFT back to the hover pose of {st.name}")
         self._freeze_level("leaving the jig")
-        ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.025, w=0.15)
+        ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.01, w=0.1)
         self.s.hold(0.3)
         self._wizard_end()
         self._sync_target()
@@ -1637,9 +1642,9 @@ def _parse():
     ap.add_argument("--rate", type=float, default=100.0)
     ap.add_argument("--v-lin", type=float, default=0.15)
     ap.add_argument("--v-ang", type=float, default=0.6)
-    ap.add_argument("--a-lin", type=float, default=0.6)
+    ap.add_argument("--a-lin", type=float, default=0.8)
     ap.add_argument("--a-ang", type=float, default=2.5)
-    ap.add_argument("--liquid", action="store_true", help="gentle preset (0.08 m/s, 0.25 m/s², 0.4 rad/s)")
+    ap.add_argument("--liquid", action="store_true", help="gentle preset (0.08 m/s, 0.8 m/s², 0.4 rad/s)")
     ap.add_argument("--free", action="store_true", help="start in FREE mode")
     ap.add_argument("--lock-yaw", action="store_true", help="start with the yaw lock on (y toggles; all puck rotation ignored)")
     ap.add_argument("--no-yaw-lock-on-hold", action="store_true",
@@ -1762,7 +1767,7 @@ def main():
                        frame=a.frame, imu_gain=(a.imu_gain if a.imu_gain is not None else 1.0), imu_rate_dps=a.imu_rate,
                        imu_loop=(a.imu_loop or a.imu_checkpoint), imu_mode=("checkpoint" if a.imu_checkpoint else "continuous"), M=setup.M)
     if a.liquid:
-        cfg.v_lin_max, cfg.a_lin_max, cfg.v_ang_max = 0.08, 0.25, 0.4
+        cfg.v_lin_max, cfg.a_lin_max, cfg.v_ang_max = 0.08, 0.8, 0.4
     scfg = StreamConfig(rate_hz=a.rate, stream=a.stream, speed_percent=a.speed,
                         tcp_xyz=tuple(a.tcp_xyz or setup.d["tcp_xyz"]), tcp_rpy=tuple(a.tcp_rpy or setup.d["tcp_rpy"]),
                         up=np.asarray(a.up if a.up is not None else setup.d["up"], float))
