@@ -1,0 +1,26 @@
+{
+  "kind": "episode",
+  "source": "spacemouse",
+  "rate_hz": 100.0,
+  "tcp_xyz": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "tcp_rpy": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "up": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "frame": "tool",
+  "imu": true,
+  "action": "absolute TCP pose p,R (+R_sent incl. IMU correction) and q_cmd",
+  "started": "20261130_213632",
+  "n": 8,
+  "duration_s": 0.09914676799962763
+}

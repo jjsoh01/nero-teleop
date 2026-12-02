@@ -1,0 +1,363 @@
+{
+  "M_tool_from_mouse": [
+    [
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      -1.0,
+      0.0
+    ]
+  ],
+  "T_tool_cam": [
+    [
+      0.04359954127437604,
+      0.9679364440212507,
+      -0.24738253846251945,
+      0.18245726279287786
+    ],
+    [
+      0.08635089171576436,
+      -0.250342415236658,
+      -0.9642988119008383,
+      0.004749096488595347
+    ],
+    [
+      -0.9953103051312974,
+      0.02068128305915438,
+      -0.09449698953125849,
+      0.005122933903013297
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "tag_size_m": 0.024,
+  "tag_size_candidates_m": [
+    0.015,
+    0.024,
+    0.032
+  ],
+  "imu": {
+    "R_tool_imu": [
+      [
+        0.0038639606892211073,
+        -0.9998664773319359,
+        0.015877572724339928
+      ],
+      [
+        0.024904179133422136,
+        -0.01577654924299371,
+        -0.9995653467160983
+      ],
+      [
+        0.9996823753920455,
+        0.004257699121349491,
+        0.02483989389489148
+      ]
+    ],
+    "u_ref_imu": [
+      0.003828337729440662,
+      0.01891322972679038,
+      -0.9998137994504431
+    ],
+    "a_up_tool": [
+      -0.031216586034274366,
+      0.9989133049111739,
+      -0.03460829420530636
+    ]
+  },
+  "up": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "tcp_xyz": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "tcp_rpy": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "history": [
+    {
+      "t": "2026-11-24T17:47:51",
+      "key": "M_tool_from_mouse",
+      "note": "mouse_map_wizard"
+    },
+    {
+      "t": "2026-11-24T18:04:30",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-24T18:04:54",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:03:33",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:03:49",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:03:50",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:06",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:07",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:08",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:09",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:10",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:11",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:12",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:04:13",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:15:44",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:16:27",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-25T18:28:56",
+      "key": "T_tool_cam",
+      "note": "camera_fit_wizard tag 7"
+    },
+    {
+      "t": "2026-11-26T16:42:05",
+      "key": "T_tool_cam_prev",
+      "note": "previous camera extrinsic (for tools/migrate_stations.py)"
+    },
+    {
+      "t": "2026-11-26T16:42:05",
+      "key": "T_tool_cam",
+      "note": "camera_fit_wizard tag 8"
+    },
+    {
+      "t": "2026-11-26T17:43:16",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-26T17:43:48",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-26T17:45:04",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-26T17:45:10",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-26T17:45:13",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-26T17:55:39",
+      "key": "q_pref",
+      "note": "posture preference (n)"
+    },
+    {
+      "t": "2026-11-30T19:21:16",
+      "key": "tag_size_m",
+      "note": "0.03 -> 0.015 (15 mm tags)"
+    },
+    {
+      "t": "2026-11-30T19:50:52",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T19:51:32",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T19:52:12",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T19:52:43",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T20:01:08",
+      "key": "tag_size_m",
+      "note": "0.015 -> 0.024 default; candidates 24/32 mm (30/40 mm overall) auto-identified"
+    },
+    {
+      "t": "2026-11-30T20:14:24",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T20:14:54",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T20:19:25",
+      "key": "T_tool_cam_prev",
+      "note": "previous camera extrinsic (for tools/migrate_stations.py)"
+    },
+    {
+      "t": "2026-11-30T20:19:25",
+      "key": "T_tool_cam",
+      "note": "camera_fit_wizard tag 8"
+    },
+    {
+      "t": "2026-11-30T20:21:53",
+      "key": "tag_size_candidates_m",
+      "note": "15 / 24 / 32 mm (small 15 mm + 30/40 mm overall prints)"
+    },
+    {
+      "t": "2026-11-30T21:29:46",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T21:36:33",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T21:42:36",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T21:43:10",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T22:02:46",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T22:14:01",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T22:14:56",
+      "key": "imu",
+      "note": "teleop wizard"
+    },
+    {
+      "t": "2026-11-30T22:39:46",
+      "key": "object_edge",
+      "note": "object edge ROI (object_edge_check)"
+    }
+  ],
+  "arm": "nero",
+  "T_tool_cam_prev": [
+    [
+      -0.06198341233913236,
+      0.3009506228099798,
+      0.9516232338615332,
+      -0.037273722991777954
+    ],
+    [
+      0.029314415160787585,
+      0.9535941600426335,
+      -0.29966455078364795,
+      -0.0697273450597023
+    ],
+    [
+      -0.9976465915636551,
+      0.009322047139424514,
+      -0.06792921152606027,
+      0.0023661849642775106
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "q_pref": [
+    -0.03221282204235699,
+    0.6689554154518297,
+    -1.5521527252964429,
+    1.258616076504148,
+    -0.8301090614964166,
+    -0.15611219805367593,
+    0.15586095904472408
+  ],
+  "object_edge": {
+    "roi": [
+      431,
+      116,
+      916,
+      266
+    ],
+    "dir": "down",
+    "near_m": 0.25
+  }
+}

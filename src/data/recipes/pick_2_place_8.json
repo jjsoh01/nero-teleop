@@ -1,0 +1,35 @@
+{
+  "comment": "auto: pick_2 \u2192 place_8 (teleop h/j); 'return' replays the recorded drive when one exists",
+  "steps": [
+    {
+      "return": "pick_2"
+    },
+    {
+      "approach": "pick_2",
+      "speed": 0.03
+    },
+    {
+      "gripper": "close",
+      "wait": 1.0
+    },
+    {
+      "retreat": "pick_2",
+      "speed": 0.05
+    },
+    {
+      "return": "place_8"
+    },
+    {
+      "approach": "place_8",
+      "speed": 0.03
+    },
+    {
+      "gripper": "open",
+      "wait": 1.0
+    },
+    {
+      "retreat": "place_8",
+      "speed": 0.05
+    }
+  ]
+}

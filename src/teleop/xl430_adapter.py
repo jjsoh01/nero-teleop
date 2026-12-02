@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""XL430 rack-and-pinion gripper (src/xl430_gripper.py) behind the small
+gripper interface the teleop / demo use (set / toggle / is_open / mode / open_m),
+with the blocking Dynamixel calls moved to a worker thread so the 100 Hz arm
+stream never stalls while the jaws move.
+
+    g = XL430TeleopGripper(port="auto", dxl_id=12, baud=1000000, force_pct=None, object_mm=0.0)
+    g.set(False)          # grip (object_mm > 0: close onto the object with the force limit) / close
+    g.set(True)           # open fully
+    g.jog(+5.0)           # gap +5 mm (needs the mm calibration: setcal --open-mm)
+    g.status_line         # "gap 31.2 mm  load 3 %  OPEN" (refreshed by the worker)
+    g.close_driver()
+"""
+from __future__ import annotations
+
+import glob
+import os
+import queue
+import sys
+import threading
+import time
+
+_SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+
+def find_openrb_port():
+    """/dev/serial/by-id/*ROBOTIS* (OpenRB-150) if present, else the module's auto_port()."""
+    cands = sorted(glob.glob("/dev/serial/by-id/*ROBOTIS*")) + sorted(glob.glob("/dev/serial/by-id/*OpenRB*"))
+    if cands:
+        return os.path.realpath(cands[0])
+    import xl430_gripper as xg  # noqa: WPS433
+    port = xg.auto_port()
+    # an Arduino board is never the gripper: refuse instead of timing out on ID 1 there
+    by_id = {os.path.realpath(p): os.path.basename(p) for p in glob.glob("/dev/serial/by-id/*")}
+    if "arduino" in by_id.get(os.path.realpath(port), "").lower():
+        others = ", ".join(f"{k} ({v})" for k, v in sorted(by_id.items()))
+        raise RuntimeError(f"gripper board (OpenRB-150, shows up as /dev/serial/by-id/*ROBOTIS*) not found; "
+                           f"only {others or 'no serial devices'} present — check its USB cable, "
+                           f"or pass the port explicitly: --xl430 /dev/ttyACMx")
+    return port
+
+
+class XL430TeleopGripper:
+    mode = "xl430"
+
+    def __init__(self, port="auto", dxl_id=1, baud=57600, force_pct=None, object_mm=0.0,
+                 home=True, log=print, stop_load_pct=None, grasp_load_pct=None):
+        import xl430_gripper as xg  # noqa: WPS433
+        self.xg, self.log = xg, log
+        self.port = find_openrb_port() if port in (None, "auto") else port
+        kw = xg.cal_config()                     # file defaults < gripper_cal.json < CLI
+        if stop_load_pct is not None:
+            kw["stop_load_pct"] = float(stop_load_pct)
+        if grasp_load_pct is not None:
+            kw["grasp_load_pct"] = float(grasp_load_pct)
+        if force_pct is not None:
+            kw["grip_pwm_pct"] = float(force_pct)
+        cfg = xg.GripperConfig(**kw)
+        cfg._explicit = set(kw)                  # CLI / cal values are not re-scaled for the motor model
+        log(f"[gripper] thresholds: hard-stop load {cfg.stop_load_pct:.0f}% for {cfg.stop_load_hold_s:.2f}s, "
+            f"grasp load {min(cfg.grasp_load_pct, cfg.grip_pwm_pct*0.6):.0f}% (grip output {cfg.grip_pwm_pct:.0f}%)")
+        self.g = xg.XL430Gripper(self.port, baud, dxl_id, cfg)
+        self.g.verbose = False
+        self.g.connect()
+        self.g.setup()
+        self.force_pct = force_pct
+        self.object_mm = float(object_mm)
+        self.is_open = True
+        self.grasped = False
+        self.busy = False
+        self.status_line = "gripper: connecting"
+        self.open_m = (cfg.gap_open_mm or 0.0) * 1e-3
+        self._q = queue.Queue()
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, daemon=True)
+        if home:
+            log(f"[gripper] {self.g.model_name} id {dxl_id} on {self.port} — homing (jaws move to the stops)")
+            self._q.put(("home", ()))
+        else:
+            log(f"[gripper] {self.g.model_name} id {dxl_id} on {self.port} — NOT homed (--xl430-no-home); open/close need a home first")
+        self._th.start()
+
+    # ---- teleop interface --------------------------------------------------------
+    def set(self, open_):
+        self.is_open = bool(open_)
+        self._q.put(("open" if open_ else "grip", ()))
+
+    def toggle(self):
+        self.set(not self.is_open)
+
+    def jog(self, delta_mm):
+        self._q.put(("jog", (float(delta_mm),)))
+
+    def grip(self, object_mm=None, force_pct=None):
+        self.is_open = False
+        self._q.put(("grip", (object_mm, force_pct)))
+
+    def close_driver(self):
+        self._stop.set()
+        self._q.put(("quit", ()))
+        self._th.join(timeout=3.0)
+        try:
+            self.g.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- worker ------------------------------------------------------------------
+    def _run(self):
+        t_status = 0.0
+        while not self._stop.is_set():
+            try:
+                cmd, args = self._q.get(timeout=0.25)
+            except queue.Empty:
+                if time.monotonic() - t_status > 0.5:
+                    self._refresh_status()
+                    t_status = time.monotonic()
+                continue
+            if cmd == "quit":
+                break
+            self.busy = True
+            try:
+                self._exec(cmd, args)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[gripper] {cmd} failed: {e.__class__.__name__}: {e}")
+            self.busy = False
+            self._refresh_status()
+
+    def _exec(self, cmd, args):
+        g = self.g
+        if cmd == "home":
+            g.ensure_homed(force=False, allow_skip=True, timeout_s=30.0, verify_open=True)
+            self.open_m = (g.cfg.gap_open_mm or 0.0) * 1e-3
+            self.log(f"[gripper] homed — {'gap ' + format(g.get_gap_mm(), '.1f') + ' mm' if g.cfg.is_calibrated() else 'no mm calibration (setcal --open-mm)'}")
+        elif cmd == "open":
+            g.open()
+            self.grasped = False
+        elif cmd == "grip":
+            object_mm, force = (args + (None, None))[:2]
+            object_mm = self.object_mm if object_mm is None else object_mm
+            force = self.force_pct if force is None else force
+            if object_mm > 0 and g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None:
+                self.grasped = g.grip(object_mm=object_mm, force_pct=force)
+            else:
+                if force is not None:
+                    g.set_output_limit(force)
+                g.close(touch=False)
+                self.grasped = g.is_grasped()
+            self.log(f"[gripper] {'GRASPED' if self.grasped else 'closed (nothing held)'}")
+        elif cmd == "jog":
+            if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
+                self.log("[gripper] jog needs the mm calibration: python src/xl430_gripper.py setcal --open-mm <measured>")
+                return
+            r = g.move_mm(args[0])
+            self.is_open = True
+
+    def _refresh_status(self):
+        try:
+            st = self.g.status()
+        except Exception as e:  # noqa: BLE001
+            self.status_line = f"gripper: read error {e.__class__.__name__}"
+            return
+        gap = st.get("gap_mm")
+        parts = [f"gap {gap:.1f} mm" if gap is not None else f"pos {st['position_tick']} tick",
+                 f"load {st['load_pct']:+.0f}%"]
+        if self.busy:
+            parts.append("MOVING")
+        else:
+            parts.append("GRASPED" if self.grasped else ("OPEN" if self.is_open else "CLOSED"))
+        if st.get("hw_error"):
+            parts.append("HW ERROR " + ",".join(st["hw_error"]))
+        if st["temp_c"] >= 55:
+            parts.append(f"{st['temp_c']}°C")
+        self.status_line = "gripper " + "  ".join(parts)

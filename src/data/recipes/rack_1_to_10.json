@@ -1,0 +1,65 @@
+{
+  "comment": "6x4 bed (139 x 96 mm pitch, slot 1 bottom-left, row-major). Teach: slot 1 = st_01 (t, then a), slot 2 = st_02 (t), slot 7 = st_07 (t). Tags: id = tag_base + slot, printed into each nest at the same relative spot.",
+  "steps": [
+    {
+      "grid": "rack",
+      "origin": "st_01",
+      "col_ref": "st_02",
+      "row_ref": "st_07",
+      "cols": 6,
+      "rows": 4,
+      "tag_base": 0,
+      "pitch": [
+        0.139,
+        0.096
+      ]
+    },
+    {
+      "goto": "st_01"
+    },
+    {
+      "align": "rack",
+      "slot": 1
+    },
+    {
+      "approach": "rack",
+      "slot": 1,
+      "speed": 0.03
+    },
+    {
+      "gripper": "close",
+      "wait": 1.0
+    },
+    {
+      "retreat": "rack",
+      "slot": 1,
+      "speed": 0.05
+    },
+    {
+      "goto": "rack",
+      "slot": 10,
+      "speed": 0.08
+    },
+    {
+      "align": "rack",
+      "slot": 10
+    },
+    {
+      "approach": "rack",
+      "slot": 10,
+      "speed": 0.03
+    },
+    {
+      "gripper": "open",
+      "wait": 1.0
+    },
+    {
+      "retreat": "rack",
+      "slot": 10,
+      "speed": 0.05
+    },
+    {
+      "goto": "st_00"
+    }
+  ]
+}

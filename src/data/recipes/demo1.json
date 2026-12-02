@@ -1,0 +1,16 @@
+{
+  "comment": "pick at st_01, place at st_02, return to st_00 (home). Teach with spacemouse_teleop: t = station (+tag snapshot), a = approach.",
+  "steps": [
+    {"goto": "st_01"},
+    {"align": "st_01", "gain": 0.7, "tol_mm": 1.0, "tol_deg": 0.3},
+    {"approach": "st_01", "speed": 0.03},
+    {"gripper": "close", "wait": 1.0},
+    {"retreat": "st_01", "speed": 0.05},
+    {"goto": "st_02", "mode": "cartesian", "speed": 0.08},
+    {"align": "st_02"},
+    {"approach": "st_02", "speed": 0.03},
+    {"gripper": "open", "wait": 1.0},
+    {"retreat": "st_02", "speed": 0.05},
+    {"goto": "st_00"}
+  ]
+}

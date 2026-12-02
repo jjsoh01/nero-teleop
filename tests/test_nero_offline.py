@@ -1,0 +1,341 @@
+"""Offline checks for the Nero (7-DoF) path WITHOUT the nero-control repo:
+arm_models.MdhModel("nero") (pyAgxArm MDH table), nero defaults (up = base +X).
+
+    python3 tests/test_nero_offline.py
+"""
+import math
+import os
+import types
+import copy
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "src")
+for d in ("teleop", "demo"):
+    sys.path.insert(0, os.path.join(SRC, d))
+
+import arm_models as am  # noqa: E402
+import wt901c  # noqa: E402
+import stations as stn  # noqa: E402
+import visual_align as va  # noqa: E402
+import vision_d405 as vd  # noqa: E402
+import run_demo  # noqa: E402
+import spacemouse_teleop as smt  # noqa: E402
+from setup_store import Setup  # noqa: E402
+from nero_stream import NeroStreamer, StreamConfig, FakeRobot, make_T, inv_T, log_rot, exp_rot  # noqa: E402
+
+MODEL = am.MdhModel("nero")
+SETUP = Setup(path="/tmp/nero_setup_test.json", arm="nero")
+M = SETUP.M
+T_TOOL_CAM = SETUP.T_tool_cam
+UP = SETUP.up
+A_UP_TOOL = M @ np.array([0.0, 0.0, 1.0])
+R_DOWN = np.array([[-1.0, 0, 0], [0, 1.0, 0], [0, 0, -1.0]])      # level: tool -x (container up) = base +X = UP
+OFFSET = np.array([0.0, 0.010, -0.012, 0.0, 0.015, 0.008, 0.006])   # hidden sag/backlash [rad]
+P0 = [-0.30, 0.0, 0.40]                                              # reachable level pose, joints mid-range
+
+
+def scfg():
+    return StreamConfig(up=UP.copy())
+
+
+def q_at(p):
+    q, ok = MODEL.ik_global(np.asarray(p, float), R_DOWN, n_restarts=32)
+    assert ok, f"unreachable {p}"
+    return q
+
+
+def true_T(s, robot):
+    R, p = s.fk(robot.q_actual())
+    return make_T(R, p)
+
+
+def true_tilt_deg(s, robot):
+    R = true_T(s, robot)[:3, :3]
+    return math.degrees(math.acos(min(1.0, float((R @ A_UP_TOOL) @ UP))))
+
+
+class ScriptedMouse:
+    def __init__(self):
+        self.axes = np.zeros(6)
+        self.buttons = [0, 0]
+        self.last_t = time.monotonic()
+
+    def read(self):
+        self.last_t = time.monotonic()
+        return self.axes.copy(), list(self.buttons)
+
+    def close(self):
+        pass
+
+
+def test_fk_ik():
+    rng = np.random.default_rng(1)
+    worst = 0.0
+    for _ in range(50):
+        q = rng.uniform(MODEL.lo, MODEL.hi)
+        R, p = MODEL.fk_flange(q)
+        q2, pe, ae = MODEL.ik(q + rng.normal(0, 0.05, 7), p, R, iters=60)
+        worst = max(worst, pe * 1e3)
+    print(f"FK/IK  round trip from a 3° perturbed start: worst {worst:.3f} mm")
+    assert worst < 1.0          # 7-DoF DLS from a 3° kick; piper test uses 0.5
+
+
+def test_teleop():
+    cfg = smt.TeleopConfig(M=M)
+    c = scfg()
+    robot = FakeRobot(q_at(P0), lag=0.05, fixed_dt=1.0 / c.rate_hz)
+    s = NeroStreamer(robot, c, model=MODEL)
+    mouse = ScriptedMouse()
+    tele = smt.SpaceMouseTeleop(s, mouse, cfg, keys=None, hud=False)
+    assert tele.locked
+    dt = s.dt
+    mouse.axes[:] = [0.6, 0.0, 0.0, 0.0, 0.0, 0.6]          # forward + twist
+    p0, t_ik = tele.p.copy(), []
+    for i in range(200):
+        t0 = time.perf_counter()
+        tele.step(dt, i * dt)
+        t_ik.append(time.perf_counter() - t0)
+    tilt, moved = tele._tilt(tele.R), np.linalg.norm(tele.p - p0)
+    yaw = tele._yaw_deg()
+    print(f"LOCK   moved {moved*1e3:.1f} mm, yaw {yaw:+.1f} deg, tilt {math.degrees(tilt):.4f} deg, "
+          f"IK rejections {s.n_ik_fail}, step {np.mean(t_ik)*1e3:.2f} ms mean / {np.max(t_ik)*1e3:.2f} max")
+    assert tilt < 1e-4 and moved > 0.05 and abs(yaw) > 5 and s.n_ik_fail == 0, (tilt, moved, yaw, s.n_ik_fail)
+    fwd = tele.R @ (M @ np.array([1.0, 0, 0]))
+    assert fwd @ (tele.v[:3] / np.linalg.norm(tele.v[:3])) > 0.99
+    tele.toggle_lock()
+    mouse.axes[:] = [0, 0, 0, 0, 0.7, 0]
+    for i in range(100):
+        tele.step(dt, 2 + i * dt)
+    tilt_free = tele._tilt(tele.R)
+    tele.toggle_lock()
+    mouse.axes[:] = 0
+    for i in range(150):
+        tele.step(dt, 3 + i * dt)
+    print(f"FREE   tilt {math.degrees(tilt_free):.1f} deg → LOCK re-level {math.degrees(tele._tilt(tele.R)):.4f} deg")
+    assert tilt_free > math.radians(5) and tele._tilt(tele.R) < 1e-4
+
+
+def test_leveling():
+    c = scfg()
+    robot = FakeRobot(q_at(P0), lag=0.05, joint_offset=OFFSET)
+    s = NeroStreamer(robot, c, model=MODEL)
+    imu = wt901c.FakeIMU(lambda: true_T(s, robot)[:3, :3], np.eye(3), UP, noise_deg=0.05)
+    ctrl = wt901c.LevelController(wt901c.ImuLevel(a_up_tool=A_UP_TOOL), gain=1.5)
+    s.hold(0.5)
+    tilt_open = true_tilt_deg(s, robot)
+    s.R_filter = lambda R, v, w, dt: ctrl.update(imu.latest(), R, v, w, dt)
+    R_t = s.R.copy()
+    for _ in range(300):
+        s.track(s.p, R_t)
+        s.update_measurement()
+        time.sleep(0.01)
+    tilt_closed = true_tilt_deg(s, robot)
+    print(f"LEVEL  true tilt {tilt_open:.2f} deg open-loop → {tilt_closed:.3f} deg with the IMU loop")
+    assert tilt_open > 0.5 and tilt_closed < 0.1
+
+
+def test_mount_fit_auto_up():
+    """Setup says up = +X but the arm is really table-mounted (+Z): the k wizard
+    must detect +Z from the tilt data, fit R_tool_imu, and the IMU loop must then
+    level the tool against the TRUE gravity."""
+    import calib_wizards as cw
+    true_up = np.array([0.0, 0.0, 1.0])
+    R_level_true = np.array([[0, 0, 1.0], [0, 1.0, 0], [-1.0, 0, 0]])     # tool -x (A_UP_TOOL) → base +Z
+    assert np.allclose(R_level_true @ A_UP_TOOL, true_up)
+    c = StreamConfig(up=UP.copy())                                           # wrong belief: +X
+    for p_try in ([-0.30, 0.0, 0.40], [0.30, 0.0, 0.35], [0.0, 0.30, 0.35], [-0.25, 0.15, 0.30],
+                  [0.25, -0.15, 0.30], [0.0, -0.30, 0.40]):
+        q0, ok = MODEL.ik_global(np.array(p_try), R_level_true, n_restarts=48)
+        if ok:
+            break
+    assert ok, "no reachable level pose for the table-mount test"
+    robot = FakeRobot(q0, lag=0.05, joint_offset=OFFSET)
+    s = NeroStreamer(robot, c, model=MODEL)
+    R_ti = exp_rot(np.array([0.3, -0.5, 0.8]))                               # arbitrary IMU mounting
+    imu = wt901c.FakeIMU(lambda: true_T(s, robot)[:3, :3], R_ti, true_up, noise_deg=0.1)
+    level = wt901c.ImuLevel(a_up_tool=A_UP_TOOL)
+    msgs = []
+    rms, info = cw.imu_mount_fit(s, imu, level, log=msgs.append, angle_deg=8.0, estimate_world_up=True)
+    print(f"AUTOUP best {info['best']} (clear={info['clear']}) table " +
+          " ".join(f"{k}:{v:.2f}" for k, v in sorted(info["table"].items(), key=lambda kv: kv[1])) +
+          f"  refined {info['refined_off_deg']:.1f}° off")
+    assert info["best"] == "+z" and info["clear"] and info["up_changed"]
+    s.up = info["up"]
+    rms = level.fit_mount([(R, u, s.up) for R, u in cw._last_pairs])
+    mount_err = math.degrees(np.linalg.norm(log_rot(level.R_tool_imu @ R_ti.T)))
+    print(f"AUTOUP mount fit rms {rms:.2f}°, R_tool_imu error {mount_err:.2f}° (FK sag leaks in, harmless)")
+    assert mount_err < 5.0
+    # level reference: pretend the tool rests flat (true orientation exactly level)
+    ref_R = R_level_true
+    ctrl = wt901c.LevelController(level, gain=1.5)
+    level.u_ref_imu = (R_ti.T @ (ref_R.T @ true_up))                            # what the IMU sees when truly level
+    s.R_filter = lambda R, v, w, dt: ctrl.update(imu.latest(), R, v, w, dt)
+    R_t = s.R.copy()
+    for _ in range(300):
+        s.track(s.p, R_t)
+        s.update_measurement()
+        time.sleep(0.01)
+    R_true = true_T(s, robot)[:3, :3]
+    tilt_true = math.degrees(math.acos(min(1.0, float((R_true @ A_UP_TOOL) @ true_up))))
+    print(f"AUTOUP closed-loop true tilt vs real gravity {tilt_true:.3f}°")
+    assert tilt_true < 0.1
+
+
+def test_i_then_k_then_lock(tmpdir):
+    """Operator flow with a wrong setup up (+X) on a table-mounted arm (+Z) and the
+    tool resting flat: i measures world up from FK and fixes the setup, k fits the
+    mount, i again adopts the IMU level axis, l (LOCK) lands level for real."""
+    import calib_wizards as cw
+    true_up = np.array([0.0, 0.0, 1.0])
+    R_flat = np.array([[0, 0, 1.0], [0, 1.0, 0], [-1.0, 0, 0]])                  # A_UP_TOOL (tool -x) → +Z
+    for p_try in ([0.30, 0.0, 0.35], [-0.30, 0.0, 0.40], [0.0, 0.30, 0.35], [0.25, -0.15, 0.30]):
+        q0, ok = MODEL.ik_global(np.array(p_try), R_flat, n_restarts=48)
+        if ok:
+            break
+    assert ok
+    q0 = q0 - OFFSET          # the operator rests the tool TRULY flat: actual joints (q0 + sag) give R_flat
+    setup = Setup(path=os.path.join(tmpdir, "nero_setup.json"), arm="nero")      # up = +X (wrong)
+    c = StreamConfig(up=setup.up.copy())
+    robot = FakeRobot(q0, lag=0.05, joint_offset=OFFSET, fixed_dt=1.0 / c.rate_hz)
+    s = NeroStreamer(robot, c, model=MODEL)
+    R_ti = exp_rot(np.array([-0.4, 0.7, 0.2]))
+    imu = wt901c.FakeIMU(lambda: true_T(s, robot)[:3, :3], R_ti, true_up, noise_deg=0.1)
+    level = wt901c.ImuLevel(a_up_tool=A_UP_TOOL)
+    mouse = ScriptedMouse()
+    tele = smt.SpaceMouseTeleop(s, mouse, smt.TeleopConfig(M=M, imu_loop=True), keys=None, hud=False, setup=setup,
+                                imu=imu, level=level, auto_up=True)                  # this test exercises the IMU loop
+    tele.locked = False
+    tele.imu_set_level()                                                          # i (tool is flat NOW)
+    assert np.allclose(s.up, true_up), s.up
+    assert np.allclose(setup.up, true_up) and setup.was_set("up")
+    tele.imu_fit_mount()                                                          # k (uses the corrected up)
+    mount_err = math.degrees(np.linalg.norm(log_rot(level.R_tool_imu @ R_ti.T)))
+    d_axis = math.degrees(math.acos(min(1.0, float(tele.a_up_tool @ A_UP_TOOL))))
+    print(f"I-K-L  up fixed to {s.up.astype(int).tolist()}, mount err {mount_err:.2f}°, "
+          f"LOCK axis {d_axis:.2f}° from nominal")
+    assert mount_err < 5 and d_axis < 3
+    # drive away in FREE (tilt the tool 12°), then LOCK → must come back level vs TRUE gravity
+    mouse.axes[:] = [0, 0, 0, 0, 0.8, 0]
+    for i in range(120):
+        tele.step(s.dt, i * s.dt)
+    mouse.axes[:] = 0
+    tilt_free = math.degrees(math.acos(min(1.0, float((true_T(s, robot)[:3, :3] @ A_UP_TOOL) @ true_up))))
+    tele.toggle_lock()
+    for i in range(400):
+        tele.step(s.dt, 2 + i * s.dt)
+        time.sleep(0.002)
+    tilt_lock = math.degrees(math.acos(min(1.0, float((true_T(s, robot)[:3, :3] @ A_UP_TOOL) @ true_up))))
+    print(f"I-K-L  FREE tilt {tilt_free:.1f}° → LOCK true tilt {tilt_lock:.3f}° (vs real gravity, sag included)")
+    assert tilt_free > 8 and tilt_lock < 0.15
+    # restart: the saved setup must reproduce the same level axis and up
+    setup2 = Setup(path=setup.path, arm="nero")
+    tele2 = smt.SpaceMouseTeleop(NeroStreamer(robot, StreamConfig(up=setup2.up), model=MODEL), mouse,
+                                 smt.TeleopConfig(M=M), keys=None, hud=False, setup=setup2, imu=imu,
+                                 level=setup2.imu_level())
+    assert np.allclose(tele2.a_up_tool, tele.a_up_tool, atol=1e-6) and np.allclose(tele2.s.up, true_up)
+
+
+def test_level_checkpoint(tmpdir):
+    """--imu-checkpoint: no continuous IMU loop in LOCK (the hidden joint offsets leave a real tilt
+    after the FK-only LOCK), one level_checkpoint() brings the TRUE tilt under 0.15° and the
+    correction stays folded into the target afterwards."""
+    true_up = np.array([0.0, 0.0, 1.0])
+    R_flat = np.array([[0, 0, 1.0], [0, 1.0, 0], [-1.0, 0, 0]])
+    for p_try in ([0.30, 0.0, 0.35], [-0.30, 0.0, 0.40], [0.0, 0.30, 0.35], [0.25, -0.15, 0.30]):
+        q0, ok = MODEL.ik_global(np.array(p_try), R_flat, n_restarts=48)
+        if ok:
+            break
+    assert ok
+    off = 3.0 * OFFSET                                  # bigger hidden sag: a clear tilt is left after the FK-only LOCK
+    q0 = q0 - off
+    setup = Setup(path=os.path.join(tmpdir, "nero_setup.json"), arm="nero")
+    c = StreamConfig(up=setup.up.copy())
+    robot = FakeRobot(q0, lag=0.05, joint_offset=off, fixed_dt=1.0 / c.rate_hz)
+    s = NeroStreamer(robot, c, model=MODEL)
+    R_ti = exp_rot(np.array([-0.4, 0.7, 0.2]))
+    imu = wt901c.FakeIMU(lambda: true_T(s, robot)[:3, :3], R_ti, true_up, noise_deg=0.1)
+    level = wt901c.ImuLevel(a_up_tool=A_UP_TOOL)
+    mouse = ScriptedMouse()
+    tele = smt.SpaceMouseTeleop(s, mouse, smt.TeleopConfig(M=M, imu_loop=True, imu_mode="checkpoint"), keys=None, hud=False,
+                                setup=setup, imu=imu, level=level, auto_up=True)
+    tele.locked = False
+    tele.imu_set_level()
+    tele.imu_fit_mount()
+    tilt_of = lambda: math.degrees(math.acos(min(1.0, float((true_T(s, robot)[:3, :3] @ A_UP_TOOL) @ true_up))))  # noqa: E731
+    mouse.axes[:] = [0, 0, 0, 0, 0.8, 0]
+    for i in range(120):
+        tele.step(s.dt, i * s.dt)
+    mouse.axes[:] = 0
+    tele.toggle_lock()
+    for i in range(300):                               # LOCK on FK only: the continuous loop must stay quiet
+        tele.step(s.dt, 2 + i * s.dt)
+        time.sleep(0.002)
+    assert tele.level_ctrl is not None and not tele.level_ctrl.active
+    corr_before = math.degrees(float(np.linalg.norm(log_rot(tele.level_ctrl.R_corr))))
+    tilt_lock = tilt_of()
+    t_cp = tele.level_checkpoint("test")
+    tilt_cp = tilt_of()
+    for i in range(200):                               # afterwards: the folded correction holds, nothing integrates
+        tele.step(s.dt, 6 + i * s.dt)
+    tilt_after = tilt_of()
+    print(f"CHECKPT LOCK (FK only) true tilt {tilt_lock:.2f}° (loop corr {corr_before:.2f}°) → checkpoint {tilt_cp:.3f}° "
+          f"(IMU said {t_cp:.2f}°) → 2 s later {tilt_after:.3f}°, {tele.n_checkpoints} checkpoint")
+    assert corr_before < 1e-6, "continuous loop integrated in checkpoint mode"
+    assert tilt_lock > 0.3, tilt_lock
+    assert tilt_cp < 0.15 and tilt_after < 0.2, (tilt_cp, tilt_after)
+
+
+def test_align_and_grid(tmpdir):
+    c = scfg()
+    T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
+    p1 = np.array(P0) + np.array([0.0, 0.08, 0.0])
+    ax, ay = np.array([0, 1.0, 0]), np.array([0, 0, -1.0])           # bed plane ⟂ UP (+X): columns along +Y, rows along -Z
+    robot = FakeRobot(q_at(p1), lag=0.05, joint_offset=OFFSET)
+    s = NeroStreamer(robot, c, model=MODEL)
+    cam0 = vd.FakeCamera(lambda: true_T(s, robot), T_TOOL_CAM, {})
+    for name, slot, p in (("st_01", 1, p1), ("st_02", 2, p1 + 0.08 * ax), ("st_04", 4, p1 + 0.08 * ay)):
+        assert s.move_line(p, R_DOWN, v=0.3), s.last_reject
+        s.hold(0.3)
+        cam0.tags[slot] = true_T(s, robot) @ T_TOOL_CAM @ T_tag
+        d = cam0.detect()[slot]
+        st = stn.make_station(name, s.q_cmd, s.p, s.R, True, (slot, 0.02, d.T_cam_tag, d.reproj_err_px))
+        if slot == 1:
+            s.move_tool(dp_tool=-A_UP_TOOL * 0.04, v=0.15)
+            s.hold(0.3)
+            stn.set_approach(st, s.p, s.R)
+            s.move_tool(dp_tool=A_UP_TOOL * 0.04, v=0.15)
+        st.save(tmpdir)
+    steps = [{"grid": "rack", "origin": "st_01", "col_ref": "st_02", "row_ref": "st_04", "cols": 3, "rows": 2},
+             {"goto": "st_01"}, {"align": "rack", "slot": 1}, {"approach": "rack", "slot": 1, "speed": 0.1},
+             {"gripper": "close", "wait": 0.1}, {"retreat": "rack", "slot": 1, "speed": 0.15},
+             {"goto": "rack", "slot": 5, "speed": 0.25}, {"align": "rack", "slot": 5},
+             {"approach": "rack", "slot": 5, "speed": 0.1}, {"gripper": "open", "wait": 0.1},
+             {"retreat": "rack", "slot": 5, "speed": 0.15}]
+    robot, cam, imu = run_demo.build_fake_world(c, ["st_01", "st_02", "st_04"], OFFSET, T_TOOL_CAM, UP, tmpdir,
+                                                grid_steps=[steps[0]], model=MODEL)
+    s = NeroStreamer(robot, c, model=MODEL)
+    # perturb the start so the first align has work to do
+    s.move_line(s.p + np.array([0.01, -0.012, 0.008]), exp_rot(UP * math.radians(3)) @ s.R, v=0.2)
+    msgs = []
+    demo = run_demo.Demo(s, cam.detect, T_TOOL_CAM, None, None, None, log=msgs.append, stations_dir=tmpdir)
+    ok = demo.run(steps)
+    aligns = [r for r in demo.report if r["step"] == "align" and "station" in r]
+    print(f"DEMO   ok={ok}; aligns: " + ", ".join(f"{r['station']} {r['iters']} it {r['final_mm']:.2f} mm" for r in aligns))
+    assert ok and all(r["ok"] for r in aligns)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        test_fk_ik()
+        test_teleop()
+        test_leveling()
+        test_mount_fit_auto_up()
+        test_i_then_k_then_lock(tmp)
+        test_level_checkpoint(tmp)
+        test_align_and_grid(tmp)
+    print("all nero checks passed")

@@ -1,0 +1,16 @@
+# python
+__pycache__/
+*.pyc
+.venv
+venv/
+
+# runtime output (regenerated every run)
+src/data/logs/
+src/data/reports/
+src/data/episodes/*.npz
+src/data/paths/*.npz
+
+# local backups of removed code / old setups
+backup/
+*.tar.gz
+*.bak

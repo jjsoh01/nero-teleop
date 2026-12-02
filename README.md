@@ -1,0 +1,333 @@
+# Nero / Piper: SpaceMouse teleop · IMU leveling · camera-aligned pick & place
+
+## Nero stand-alone (no nero-control repo) — 2026-11-24
+
+이 PC에는 `nero-control` 레포가 없어서, `--arm nero` 경로는 pyAgxArm의 Nero MDH
+기구학(`arm_models.MdhModel("nero")`, 컨트롤러의 `fk()`/`get_flange_pose()`와 동일한
+플랜지 프레임)과 pyAgxArm Nero 드라이버(`arm_models.connect_nero`)로 바로 돕니다.
+`src/orientation_constrained_nero_ctrl/`를 나중에 넣으면 예전 URDF 경로가 자동으로 다시 쓰입니다.
+venv는 `~/venv` (`.venv` 심볼릭 링크).
+
+```bash
+source ~/venv/bin/activate
+python tools/nero_check.py                 # 읽기만: 펌웨어 · 모드 · 관절각 · 플랜지 좌표 · enable 상태
+python tools/nero_check.py --watch         # 5 Hz 갱신 (손으로 팔을 움직이며 관절각 확인)
+python tests/test_nero_offline.py          # 하드웨어 없이 전체 스택 검증 ("all nero checks passed")
+python src/teleop/spacemouse_teleop.py --arm nero --calib               # 퍽 축 확인 (팔 안 움직임)
+python src/teleop/spacemouse_teleop.py --arm nero --dry-run             # 실제 퍽, 가짜 팔
+python src/teleop/spacemouse_teleop.py --arm nero --can can0 --free --liquid --speed 30   # ★ 첫 실주행
+python src/teleop/spacemouse_teleop.py --arm nero --can can0 --free --liquid --speed 30 --calib-mouse   # 퍽 방향 다시 맞추기
+python src/teleop/spacemouse_teleop.py --arm nero --can can0 --v-lin 0.05 --v-ang 0.3 --up 0 0 1   # 탁상 설치일 때
+```
+
+처음 연결 시 확인된 것: 펌웨어 1.12 (`--fw auto` → pyAgxArm v112 프로파일), CAN 1 Mbps `can0`,
+컨트롤러 모드가 **LINKAGE_TEACHING_INPUT**(리더-팔로워 입력 모드)였음 — `connect_nero`가
+`set_normal_mode()`로 일반 CAN 제어 모드로 바꾼 뒤 enable 합니다. 리더(LEADER) 팔은 제어하지 마세요.
+
+**퍽 방향 캘리브레이션(첫 실행 자동)**: 팔에 접속하면 `src/data/nero_setup.json`에 퍽 매핑이 저장돼
+있지 않은 경우 MOUSE MAP 위저드가 먼저 돕니다. 팔이 TCP 축 하나를 따라 1.5 cm 갔다가 돌아오면,
+**툴이 간 방향으로 퍽을 0.5 초쯤 밀어 주세요** — 3축 반복. 회전(트위스트)도 같은 매핑을 따릅니다.
+잘못 밀면(det = -1 / 같은 축 두 번) 2 초 뒤 자동 재시도(최대 3회). 이후엔 저장된 매핑을 쓰고,
+다시 맞추려면 `--calib-mouse` 또는 실행 중 `m`. 건너뛰려면 `--no-calib-mouse`.
+
+**IMU 역할(현재 기본)**: `tools/start.sh` 는 `--imu auto --imu-loop` 로 띄우므로 LOCK 에서 IMU 실시간 수평 보정이 **켜져** 있습니다
+(끄면 자세별 처짐으로 EE 각도가 1~3° 틀어짐). 단 픽앤플레이스 구간에서는 자동으로 **HELD**(멈춤): 스테이션 복귀·태그 정렬(hover 15 mm 위에서
+위치 잡기 — 카메라 보정만 동작) → `d` 하강 → `g` → `u` 상승까지 IMU 는 손대지 않고, `u` 로 올라오거나 퍽으로 hover 에서 4 cm 넘게 벗어나면
+다시 켜집니다(로그 `IMU leveling HELD / resumed`). `--no-imu-loop` 는 모니터·캘리브레이션만, `--imu-checkpoint` 는 체크포인트 방식.
+
+**자동 수평 보정(IMU LOCK) 테스트 순서** — IMU는 `--imu auto`로 찾음 (현재 `/dev/ttyUSB1`, 200 Hz)
+```bash
+python src/teleop/spacemouse_teleop.py --arm nero --can can0 --imu auto --free --liquid --speed 40
+#  i  : 툴(또는 그리퍼로 잡은 평판)을 테이블에 **완전히 평평하게 댄 상태**에서 누름.
+#       → IMU '수평' 기준 저장 + FK로 세계 수직(up)을 직접 측정해 base 축에 스냅·저장 ("up := base +z" 로그)
+#  k  : IMU MOUNT 위저드 — 팔이 두 툴 축으로 ±8° 기울고 돌아옴(4회, ~15 s) → R_tool_imu.
+#       i 를 먼저 했으면 LOCK의 수평 축을 IMU 측정값으로 바꿈 ("LOCK level axis := IMU-measured …")
+#  l  : LOCK — 툴이 IMU가 정의한 수평으로 들어가고, 폐루프가 잔류 기울기(처짐)를 지움. HUD 'imu tilt=' → 0
+#  e  : 에피소드 기록 시작/정지 (imu_tilt_deg 포함) → 종료 후 리포트
+python tools/level_report.py            # LOCK 구간 tilt 평균/p95/최대, IMU 보정량, 외란 후 복귀 시간
+```
+HUD는 FREE에서도 `imu tilt=…° (ref set; LOCK to correct)` 로 현재 기울기를 보여줍니다. 보정이 안 된 상태면
+`NOT calibrated: i flat on table, then k`. `i`에서 "puck-up axis is N° away from any base axis" 경고가
+나오면 댄 면이 툴 축에 수직이 아니거나 팔이 기울어 설치된 것 — 그 경우 로그에 찍힌 `--up x y z` 로 시작.
+
+테스트 아이디어: LOCK 상태에서 (1) 가만히 두고 tilt가 0.1° 이하로 수렴하는지, (2) 퍽으로 10–20 cm 이동·요 회전
+후에도 유지되는지, (3) 툴을 손가락으로 살짝 눌러 1–2° 기울였다 놓고 1–2 초 안에 복귀하는지, (4) 그리퍼에 무게를
+달아 처짐이 생겨도 보정되는지(`corr` 가 커짐, 6° 상한). 보정은 팔이 거의 정지해 있을 때만 적분됩니다.
+
+**태그 인식 · 스테이션 복귀 테스트** (D405 + AprilTag 36h11; 태그 크기는 `src/data/nero_setup.json`의 `tag_size_m`, 기본 30 mm)
+```bash
+python tools/tag_check.py --view                     # 팔 없이 영상 창으로 태그 확인 (--tag-size 로 인쇄 크기 지정)
+python tools/tag_check.py --tag-size 0.03            # 팔 없이: 태그 id · 위치[mm] · 거리 · 재투영오차 · 지터 (10–25 cm 에서)
+bash tools/start.sh --camera --view                  # 텔레옵 + 카메라 + 실시간 영상 창(태그 외곽선·id·거리·마지막 스테이션까지 오차)
+#  c : 카메라 외부파라미터 위저드 (태그가 보이는 상태, 팔이 ±2 cm/±6° 움직임) — 첫 1회 필수. 기본값은 추측이라 정렬이 엉뚱한 방향으로 갈 수 있음
+#  v : 지금 보이는 태그 + 마지막 스테이션까지의 보정량
+#  t : 스테이션 저장 (자세 + 그 순간 보이는 태그 전부; 가장 가까운 태그가 기본) → st_01, st_02 …
+#  b : 마지막 스테이션으로 복귀 / 1~9 : st_01~st_09 로 복귀 / 0 : 저장된 스테이션과 태그 목록
+#      복귀 = 저장 자세보다 툴 기준 5 cm 뒤 + 5 cm 위의 "사전 자세"로 관절 이동 → 보이는 태그(저장된 것 중 아무거나)로 정렬해 내려감
+#      → 태그가 몇 cm 옮겨져도 화각 안에 들어오고, 옛 자리로 돌진하지 않음. 거리는 --pre-back / --pre-up [m] 으로 조절
+python tools/station_repeat_test.py --teach --trials 5             # 현재 자세를 스테이션으로 저장하고 5회 반복 테스트
+python tools/station_repeat_test.py --station st_01 --trials 10 --offset-mm 50 --offset-deg 8
+python tools/station_repeat_test.py --station st_01 --no-align     # 카메라 보정 없이 관절 재생만의 재현 오차
+python tools/station_repeat_test.py --calib-cam --teach            # 카메라 위저드부터 (태그 보이게 두고)
+```
+카메라를 다른 방향으로 다시 달았을 때(예: 배선 때문에 180° 뒤집기): 코드는 카메라 방향을 `T_tool_cam` 으로만 알므로
+태그 보이는 곳에서 `c` 를 한 번 다시 돌리면 됩니다. 이전 값은 `T_tool_cam_prev` 로 남고, 옛 방향으로 저장한 스테이션은
+`python tools/migrate_stations.py` 로 스냅샷을 새 카메라 기준으로 변환(백업 자동)하거나 `t` 로 다시 저장하세요.
+
+복귀 메커니즘: ① 사전 자세(툴 기준 뒤+위, `--pre-back/--pre-up`, 기본 5 cm/5 cm)로 관절 이동 → ② 카메라가 본 태그와 저장
+스냅샷의 차이로 TCP를 반복 보정(최대 12회, 이득 0.7, 매 회 0.35 s 정착). `--pre-back 0 --pre-up 0` 이면 예전처럼 저장 자세로
+바로 재생. `--view` 는 반복 테스트에도 됩니다.
+
+반복 테스트 1회: 스테이션에서 무작위 ±30 mm/±5° 벗어남 → 관절 재생으로 복귀 → **복귀 직후 카메라가 본 오차**(팔 혼자의 재현
+정밀도) → 정렬 → **정렬 후 잔차**, 반복 횟수, TCP 보정량. 요약(평균/최대)과 JSON 리포트(`src/data/reports/`)가 남습니다.
+`--dry-run --teach --trials 3` 으로 하드웨어 없이 흐름을 볼 수 있습니다.
+
+**태그 크기** — "태그 크기"는 **검은 사각형 변**(8모듈)이고 흰 여백은 포함하지 않습니다(흰 1모듈 기준 ×8/10).
+기본 설정은 검은 변 15 mm 소형, 흰 여백 포함 30×30(검은 변 24 mm), 40×40(검은 변 32 mm) 세 종류를 **자동 구분**합니다: D405 스테레오 거리와
+PnP 거리의 비율로 실제 크기를 알아내 ID별로 기억합니다(`tag_size_candidates_m: [0.015, 0.024, 0.032]`). ID를 직접 지정하면 그게 우선.
+```bash
+python tools/tag_check.py --view                              # 로그의 "auto from depth among [24, 32] mm (id 3≈24, id 9≈32)" 로 확인
+python tools/tag_check.py --view --tag-overall-candidates 30,40,50 --save-tag-sizes   # 후보 변경·저장
+python tools/tag_check.py --view --tag-overall 12:30.2 --save-tag-sizes               # 특정 ID 고정
+```
+스테이션 저장 시 그때 식별된 크기가 함께 저장되고, 설정과 다르면 로드 때 경고합니다. 태그가 영상에서 60 px 미만이면 자세 추정이
+흔들리니 `v` 출력의 px 를 확인하세요(1280×720, 20 cm 거리에서 24 mm ≈ 78 px, 32 mm ≈ 104 px).
+
+**픽앤플레이스 티칭 — 시연으로 가르치기 (`h` 픽, `w` 중간점, `j` 플레이스)** — 스테이션 이름은 태그 번호 (`pick_7`, `place_8`)
+```bash
+bash tools/start.sh --camera --view --xl430
+#  ① 집는 자세(그리퍼 열린 채)에서 h : 15 mm 상승(--hover-mm) → 태그 → pick_7 저장(집는 자세는 approach) → 드라이브 녹화 시작
+#  ② 편한 중간 지점까지 이동 → w : pick_7 → mid 경로 저장, 녹화 중지
+#  ③ 랙에 딱 들어가는 자세까지 조심히 이동 → j : 30 mm 상승 → 태그 → place_8 저장 → 녹화 시작
+#  ④ 아까 중간 지점 근처로 되돌아가 → w : place_8 → mid 저장 + 자동으로 pick_7→mid + 역순(mid→place_8) 을 이어 붙여
+#     path_pick_7_to_place_8 생성(두 중간점 차이는 브릿지로 잇고 재생 때 스무딩) + 레시피 pick_7_place_8.json
+#  재생: 7 → d → g → u → 8 (이어 붙인 경로를 다듬어 재생 → 태그 정렬) → d → g → u → 7 (같은 경로를 거꾸로 재생해서 복귀)
+#  (w 를 생략하고 h → 이동 → j 로 바로 가르치는 예전 방식도 그대로 됩니다)
+python src/demo/run_demo.py --recipe src/data/recipes/pick_7_place_8.json --camera --xl430 --start-at pick_7 --step
+```
+- **카메라 보고 내려가기**: `h`/`j`를 누를 때 집는(끼운) 자세에서도 태그가 보이면 그 스냅샷을 함께 저장합니다. 재생의 `d`는
+  5 mm씩 내려가며 매 단계 태그를 보고 삽입 축에 수직인 오차와 회전을 보정하고, 마지막엔 끼운 자세 스냅샷에 0.5 mm/0.15°까지
+  정렬합니다(로그: `N guided steps, blind 0 mm, final 0.3 mm`). 끼운 자세에서 태그가 안 보이면 예전처럼 맹목 하강.
+  측면 오차가 8 mm를 넘으면 멈춥니다(뭔가 잘못된 것).
+- 재생은 기록을 그대로 틀지 않고 **다듬어서** 틉니다: 멈칫거림 제거 → 경로 모양을 정하는 경유점만 남김(TCP 기준 `--replay-tol-mm`,
+  기본 15 mm 안의 흔들림은 무시) → 경유점을 지나는 스플라인 → 가감속 제한(`--replay-qdot` 0.25 rad/s, `--replay-qddot` 0.5 rad/s²)의
+  사다리꼴 속도. 로그에 경유점 수·소요 시간·내 경로에서 최대 벗어난 거리가 찍힙니다. 원본 그대로 빠르게 틀려면 `--replay-raw`.
+- 집는 자세 바로 위에서 태그가 화각 밖이면 `--hover-back-mm 40` 으로 **뒤로도** 빠진 자세에서 읽게 하세요(상대 이동이 그대로
+  되돌리니 정밀도는 같음). 태그 일부만 보이는 건 인식 불가(AprilTag 는 네 모서리+코드 전부 필요) — 작은 태그를 2~4개 붙이면
+  재생 때 **아무거나 하나만 보여도** 정렬됩니다.
+- 복귀(`b`/숫자)는 기본으로 가르친 hover 자세로 바로 가서 정렬합니다(경로 재생 뒤와 동일); 뒤·위로 빠진 pre-pose 를 거치려면 `--pre-back 0.05 --pre-up 0.05`. 픽과 플레이스는 **서로 다른 태그**를 쓰세요(같으면 경고). 같은 태그로 다시 저장하면 덮어씁니다. 태그 번호가 10 이상이면 `0`으로 목록, `b`=최근.
+- 태그 정렬이 끝나면 **IMU 수평 보정을 고정**(HUD `IMU HELD`)하고 `d`/`g`/`u` 동안 자세를 그대로 유지합니다(지그에 닿아도 보정으로
+  비틀지 않음). `u`로 올라오면 다시 풀립니다. 레시피 재생도 동일.
+- 기록은 `h`/`j` 와 다음 `h`/`j` 사이의 조작만 담고, 마지막 하강 구간은 잘라 hover 자세로 끝나게 다듬습니다. 태그가 안 보여 저장에
+  실패하면 기록도 버려지니 `--hover-mm` 을 키워 다시.
+
+**IMU 수평 보정: 체크포인트 모드 (`--imu-checkpoint`)** — 운전 중 연속 루프 대신, 중요한 순간에만 한 번씩 수평을 맞추고 그 보정을 유지
+```bash
+bash tools/start.sh --camera --view --xl430 --imu-checkpoint   # 스테이션 도착(hover)·리플레이 정렬 직후, d 직전에 각각 1회 레벨링
+# 키 L: 지금 자리에서 한 번 레벨링 (FREE 모드·루프 HELD 중에도 동작)
+bash tools/start.sh ... --imu-loop                              # 기존 연속 루프(LOCK 중 정지 시마다 적분)
+```
+체크포인트: 팔이 선 상태로 IMU 적분기(gain 2/s)를 돌려 기울기가 0.15° 아래로 0.3 s 유지되면(최대 2.5 s) 보정을 목표 자세에
+접어 넣고 멈춥니다. 로그 `[level] checkpoint at the hover of place_8: tilt 1.63° → 0.12° in 0.9 s, attitude corrected 1.5°`.
+연속 루프는 스테이션 이동·태그 정렬·d/g/u 동안 원래 HELD 상태라서 실제로 수평이 필요한 hover 에서는 보정이 없었는데,
+체크포인트 모드는 바로 그 지점을 채웁니다. `run_demo.py --imu-checkpoint` 도 같은 동작(goto 도착·approach 직전).
+
+**스테이션 간 이동 충돌 회피 (`--transit-mm`, D405 깊이 가드)** — `b`/`1~9`/레시피 `return` 에 적용
+1. 출발·도착 중 높은 쪽보다 `--transit-mm`(기본 150 mm) 위로 수직 상승 → 카메라가 진행 방향을 보도록 요(yaw) 회전 →
+   수평 이동 → 요 복귀 → 사전자세로 하강 → 태그 정렬. (0 이면 예전처럼 관절 이동)
+2. 깊이 가드: 출발 직전 D405 깊이로 **통로(반경 10 cm) 안 가장 높은 점**을 재서 그보다 6 cm 위로 비행 높이를 올리고,
+   수평 이동 중 TCP 앞 10 cm 상자 안에 점이 잡히면 **즉시 정지**("transit BLOCKED"). 장애물을 치우고 키를 다시 누르면 재시도.
+   `--no-depth-guard` 로 끔.
+한계: 보는 건 D405(7–50 cm, 카메라 화각)뿐이라 "지금 보이는 것"만 반영되고, 보호 대상은 툴/그리퍼입니다. 팔꿈치·상완 충돌은
+검사하지 않으며 재계획도 없습니다(멈추기만 함). 넓은 장애물이 있으면 `--transit-mm` 을 키우세요.
+
+**팔꿈치(여유자유도) 조절 — `,` `.` / `n`**: Nero는 7축이라 같은 TCP 자세에서도 팔꿈치가 돌 수 있고, IK는 그 여유를
+관절 중간값(팔꿈치가 펴진 쪽)으로 천천히(0.05 rad/s) 끌고 갑니다. 그래서 한번 올라간 팔꿈치가 잘 안 내려옵니다.
+- `,` / `.` : TCP는 그대로 둔 채 팔꿈치를 한쪽/반대쪽으로 돌림 (키를 누르고 있으면 계속). 방향은 자세에 따라 다르니 둘 다 눌러보세요.
+- `n` : 지금 관절 자세를 "선호 자세"로 저장 → 이후 여유 동작이 중간값 대신 이 자세로 수렴. `N` : 해제.
+- `--ns-rate 0.1` 로 수렴 속도, `--elbow-joint` 로 돌릴 관절(기본 3) 변경.
+
+**XL430 그리퍼 (OpenRB-150, `src/xl430_gripper.py`)** — 현재 `/dev/ttyACM1`, ID 12, 1 Mbps
+```bash
+python src/xl430_gripper.py scan --port /dev/ttyACM1     # 모터 찾기 (아두이노 시리얼 모니터가 ttyACM0 을 잡고 있어도 됨)
+python src/xl430_gripper.py home                         # 전원 켠 뒤 1회 호밍 (텔레옵이 시작할 때 자동으로도 함)
+python src/xl430_gripper.py setcal --open-mm 60          # 캘리퍼로 잰 완전 열림 간격 → mm 명령·[ ] 조그 가능
+bash tools/start.sh --camera --view --xl430              # 텔레옵에 그리퍼 합치기 (--xl430 /dev/ttyACM1 로 포트 지정 가능)
+#  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %)   [ / ] : 간격 -5 / +5 mm
+#  HUD: "gripper gap 31.2 mm  load +3%  GRASPED"
+python src/demo/run_demo.py --recipe ... --xl430          # 레시피의 gripper open/close 스텝도 XL430 으로
+```
+그리퍼 명령은 별도 스레드에서 돌아 팔 스트리밍(100 Hz)을 막지 않습니다. 캘리브레이션 파일은 `src/gripper_cal.json`.
+
+주의
+* **`up` (세계 수직) 방향**: 설정 기본값은 `[1,0,0]`(옆으로 눕혀 설치한 Nero, base +X가 위).
+  탁상에 세워 설치했으면 `--up 0 0 1` 을 쓰거나 `src/data/nero_setup.json`의 `"up"`을 고치세요.
+  틀려도 시작 시 10° 이상 기울어져 있으면 자동으로 FREE 모드로 시작하지만, `l`로 LOCK에
+  들어가는 순간 "수평"으로 돌아가므로 처음엔 `--free`로 FREE 모드에서만 움직여 보세요.
+* 퍽 축 매핑도 URDF 프레임 기준 기본값이라 MDH 플랜지 프레임에선 다를 수 있음 → `m` 위저드로 1회 교정.
+* joint 6 가동범위가 -42°…+50° 로 좁습니다. 한계 근처(`nero_check.py`가 경고)에서 시작하면 IK 거절이 잦으니 손으로 중간쯤 옮기고 시작.
+* 그리퍼 `--gripper`, 웨이포인트 `p` 는 nero-control 없이도 동작(pyAgxArm AgxGripper / plain JSON).
+
+**Piper first?** Everything below takes `--arm piper` (kinematics from pyAgxArm's
+own MDH table, `src/data/piper_setup.json` defaults, same pyAgxArm API):
+```bash
+sudo bash .venv/lib/python3.10/site-packages/pyAgxArm/scripts/linux/can_activate.sh can0 1000000
+python src/teleop/spacemouse_teleop.py --arm piper --dry-run                       # no arm
+python src/teleop/spacemouse_teleop.py --arm piper --can can0 --v-lin 0.05 --v-ang 0.3
+python src/teleop/spacemouse_teleop.py --arm piper --can can0 --imu /dev/ttyUSB0 --camera --gripper
+python src/demo/run_demo.py --arm piper --recipe src/data/recipes/rack_1_to_10.json --dry-run
+python3 tests/test_piper_offline.py
+```
+Piper notes: base +Z is up (set in piper_setup.json), the tool-down flange has
+joint 6 at 0 with x pointing back toward the base; joint 6 cannot reach ±180°, so
+yaw the tool with the puck's twist and let the mapping wizard (`m`) fix the puck
+axes. `--fw default|v183|v188|v189`. The Nero code path is unchanged.
+
+Drop `src/teleop/`, `src/demo/`, `src/data/recipes/`, `tests/` and `tools/` into
+`nero-control/`. Everything talks to the arm directly through pyAgxArm and
+streams `move_j` at 100 Hz — no ROS / MoveIt / mock ros2_control. **Nothing in
+the code needs editing**: every hardware-specific number lives in
+`src/data/nero_setup.json` and is written by in-program wizards.
+
+```
+src/teleop/nero_stream.py        NeroStreamer: TCP target → IK → guards → move_j stream;
+                                 move_line / move_tool / goto_joints / hold; FakeRobot (with backlash)
+src/teleop/arm_models.py         kinematics: Nero (URDF, unchanged) · Piper/H/L/X (MDH = pyAgxArm's fk) + DLS IK
+src/teleop/wt901c.py             WT901C reader thread, register config, ImuLevel, LevelController, FakeIMU
+src/teleop/calib_wizards.py      mouse map · camera extrinsic · IMU mount · IMU level reference
+src/teleop/setup_store.py        the one JSON (nero_setup.json)
+src/teleop/sim_bridge.py         UdpRobot: same stack drives Isaac Sim (--sim)
+src/teleop/spacemouse_teleop.py  the teleop (LOCK/FREE, tool-frame puck, IMU lock, stations, recording)
+src/demo/vision_d405.py          D405 + AprilTag 36h11 → T_cam_tag; FakeCamera
+src/demo/stations.py             taught station = pose + tag snapshot + approach
+src/demo/visual_align.py         teach-by-showing alignment (camera-frame goal)
+src/demo/grid.py                 rack grid: teach 3 nests (origin, next column, next row) → all 24
+src/demo/run_demo.py             recipe runner: goto → align → approach → gripper → retreat
+tools/wt901c_check.py            your check script + --set-rate/--set-baud/--set-bandwidth/--vertical/…
+tools/make_tags.py               print sheet of AprilTags with a 100 mm scale bar
+tools/make_tag_stl.py            two-colour 3D-printable tags (white/black STL pairs, print face down)
+tools/isaac_nero_bridge.py       Isaac Sim side of --sim
+tests/                           offline checks (fake arm with backlash, fake IMU/camera, rendered tag)
+```
+
+## Install
+
+```bash
+sudo apt install libhidapi-dev
+./.venv/bin/pip install "pyspacemouse>=2" pyserial opencv-contrib-python pyrealsense2 pillow
+echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", MODE="0664", GROUP="plugdev"' | sudo tee /etc/udev/rules.d/99-hidraw-permissions.rules
+sudo usermod -aG plugdev,dialout $USER     # re-login
+python3 tests/test_teleop_offline.py && python3 tests/test_demo_offline.py
+```
+
+## 1. IMU: rate and mounting
+
+```bash
+python tools/wt901c_check.py -p /dev/ttyUSB0 --set-baud 115200          # if it was 9600; reconnect with -b 115200
+python tools/wt901c_check.py -p /dev/ttyUSB0 -b 115200 --set-rate 200 --set-bandwidth 98 \
+                             --outputs accel gyro angle --six-axis --vertical
+python tools/wt901c_check.py -p /dev/ttyUSB0 -b 115200                  # monitor: expect ~200 Hz
+```
+Default is 10 Hz with a 20 Hz filter; at 9600 baud the link carries ~20
+packets/s. 6-axis mode drops the magnetometer (useless next to motors); yaw
+comes from the camera. `--vertical` only fixes the roll/pitch *display* for a
+sensor mounted on its side — the leveling code uses the raw gravity vector and
+does not care how the IMU is mounted; the two wizards below absorb any
+mounting angle.
+
+## 2. Teleop and the four wizards
+
+```bash
+python src/teleop/spacemouse_teleop.py --dry-run                    # no arm, real puck/IMU/camera
+python src/teleop/spacemouse_teleop.py --can can0 --fw v112 --v-lin 0.05 --v-ang 0.3
+python src/teleop/spacemouse_teleop.py --can can0 --fw v112 --imu /dev/ttyUSB0 --camera --gripper
+python src/teleop/spacemouse_teleop.py --sim --free                 # Isaac Sim (see §5)
+```
+
+| key / button | action |
+|---|---|
+| btn0 (hold) / `f` | fine mode ×0.2 |
+| btn1 / `l` | LOCK (roll/pitch 0, yaw only) ↔ FREE (6 DoF) |
+| SPACE / `s` / `q` | hold / resync target to the arm / quit |
+| `p` | save point → `src/data/waypoints/sm_*.json` (nero_cli format) |
+| `t` | save **station** → `src/data/stations/st_NN.json` (pose + tag snapshot if seen) |
+| `a` | set the last station's **approach** = current pose (drive to the grasp pose first) |
+| `r` / `e` | path / episode recording → `src/data/paths`, `src/data/episodes` (npz + json) |
+| `g` | gripper open / close |
+| `v` | tags in view + the correction toward the last station (live check of the alignment) |
+| **`m`** | **MOUSE MAP wizard**: arm moves 1.5 cm along each TCP axis, you push the puck that way |
+| **`c`** | **CAMERA wizard**: tag in view, ±2 cm / ±6° moves → `T_tool_cam` |
+| **`k`** | **IMU MOUNT wizard**: arm tilts ±4° by itself (~8 s) → `R_tool_imu` |
+| **`i`** | **IMU LEVEL**: tool / gripped plate resting flat on the optical table NOW → level reference |
+
+Order on a new setup: `m` → `k` → rest the gripper (or a plate held in it) flat on the
+table, `i` → put a tag in view, `c`. All four write `src/data/nero_setup.json`; the
+teleop and the demo read it. `i` is the one that defines "level" — it does not matter
+how crooked the IMU sits, only that the tool is truly flat at that moment.
+
+### IMU leveling (LOCK + --imu)
+The lock becomes closed-loop: the IMU's tilt error is integrated into the
+commanded orientation (gain 1/s, capped at 6°), only while the arm is
+quasi-static. The tool is then level **in reality**, not just in FK —
+offline test: a 2.5° sag ends at 0.03°, and stays < 0.01° after a 10 cm carry.
+
+## 3. Teaching a pick-and-place
+
+1. Print `tools/make_tags.py --size 30 --out tags.pdf` at 100 %; glue one tag flat on
+   each station (nest / rack) where the tool camera sees it from 10–25 cm.
+2. Drive above the pick spot (`v` shows the tag). `t` → `st_01` with the tag snapshot.
+3. Drive down into the grasp pose (fine mode). `a` → approach stored relative to `st_01`.
+4. Same for the place spot → `st_02`, and a home pose `t` → `st_00`.
+5. Edit `src/data/recipes/demo1.json` (names, gripper, speeds) and run:
+
+```bash
+python src/demo/run_demo.py --recipe src/data/recipes/demo1.json --dry-run        # fake arm first
+python src/demo/run_demo.py --recipe src/data/recipes/demo1.json --imu /dev/ttyUSB0 --camera --gripper --step
+```
+
+How `align` works: the station stores how the tag looked from the camera when
+the TCP was where you wanted it; at run time the TCP is moved until the tag
+looks the same. The goal lives in the camera frame, so joint backlash and sag
+drop out and `T_tool_cam` only sets the direction of each step (a few degrees
+of error there just costs an iteration). Offline: 21 mm start error → 0.4 mm
+true error in 4 iterations; approach lands within 0.4 mm.
+
+### Rack grid (one teach for 24 nests)
+Each nest carries its own tag (id = slot number) at the same spot relative to the
+nest — put them in the bed-plate CAD with `tools/make_tag_stl.py` (import the
+`*_black.stl` into Fusion and cut it from the top face; the top face in white PLA)
+or print standalone 40 mm plates face down and glue them. Then teach only
+slot 1 (`t`, drive down, `a`), slot 2 (`t`) and slot 7 (`t`) and use
+`src/data/recipes/rack_1_to_10.json`: the `grid` step derives every nest's pose
+from the two pitches and reuses slot 1's tag snapshot and approach, so
+alignment is always against the tag right next to the target nest. Offline
+test: pick slot 1 → place slot 8, 0.25 mm camera residual.
+
+## 4. Testing without the arm (desk rig)
+
+`--dry-run` replaces only the arm. The puck, the IMU and the D405 are real if
+you pass them, so on a desk you can: check the puck map (`--calib`), watch
+`[hud] imu tilt` while tilting the EE assembly by hand after `i`, hold the
+camera over a printed tag and press `v` to see detections and the live
+correction toward a saved station. The wizards `m k c` need the arm (they move it).
+
+## 5. Isaac Sim
+
+Import `assets/nero/urdf/nero_description.urdf` once in the Isaac GUI (fix base,
+position drives), save as USD, then:
+```bash
+~/isaacsim/python.sh tools/isaac_nero_bridge.py --usd ~/nero_sim/nero.usd --prim /World/nero \
+                     --offset 0 0.012 0 0.018 0 0.02 0.01        # hidden backlash/sag
+python src/teleop/spacemouse_teleop.py --sim --free
+python src/demo/run_demo.py --recipe src/data/recipes/demo1.json --sim --yes
+```
+`--offset` makes the reported joints differ from the simulated ones, so the FK
+error of the real arm is reproduced and the IMU/camera corrections can be
+exercised (add an IMU-like sensor and a camera prim under `link7`, or keep
+using the FakeIMU/FakeCamera of `--dry-run` for those parts).
+
+## Recorded episode columns
+`t, q_cmd, q_meas, p, rpy, R, R_sent (incl. IMU correction), mouse, v_base,
+locked, fine, buttons, ik_ok, gripper_open, imu_accel, imu_gyro, imu_angle,
+imu_tilt_deg` per cycle. `p, R` (absolute TCP target) is the action label for
+imitation learning; add camera frames with a separate recorder joined on `t`.

@@ -1,0 +1,9 @@
+{
+  "invert_direction": true,
+  "span_ticks_measured": 6783,
+  "closed_tick": 6102,
+  "open_tick": -681,
+  "ticks_per_mm_measured": 45.22,
+  "gap_closed_mm": 0.0,
+  "gap_open_mm": 150.0
+}

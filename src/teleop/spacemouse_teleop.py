@@ -1,0 +1,1921 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""SpaceMouse teleop for the Nero / Piper over direct CAN — a 100 Hz streaming
+loop with IMU leveling, tool-camera station teaching and dataset recording.
+--arm piper switches kinematics, defaults (piper_setup.json) and connection;
+everything else is identical.
+
+One process: read the SpaceMouse → integrate a TCP target → IK → stream
+`move_j` (NeroStreamer). No ROS, no MoveIt.
+
+Why this is smooth where the keyboard jog was not
+    * the target moves continuously (velocity integrated at 100 Hz), so
+      consecutive joint targets differ by a fraction of a degree;
+    * `move_j` is the SDK's position-velocity mode — it smooths consecutive
+      targets and each call overwrites the previous one, i.e. it IS the
+      servo path on this arm (Nero has no command called ServoJ);
+    * velocity / acceleration caps and the joint-step guard run on the PC.
+
+Frames
+    * world up = setup file "up" (default base +X, the sideways-mounted Nero); --up to change
+      (table-mounted Nero / Piper: base +Z, i.e. --up 0 0 1)
+    * SpaceMouse read in the ROS convention (x fwd, y left, z up). M_TOOL_FROM_MOUSE
+      maps those onto TCP axes: pushing the puck moves the TCP along ITS OWN
+      axes, "forward" follows the gripper when it yaws. --calib prints the map.
+
+Modes (puck button 1 / key l)
+    LOCK  roll/pitch locked: the tool's up-axis stays up (glides level within
+          ~1 s when entering), twist = yaw about world up. With --imu the
+          lock is CLOSED-LOOP: the IMU's measured tilt is integrated into the
+          commanded orientation, so the tool is level in reality, not just in FK.
+    FREE  full 6 DoF.
+
+Keys                                   puck buttons
+    l  lock / free                      btn0 (hold) fine ×0.2
+    f  fine toggle                      btn1        lock / free
+    SPACE hold     s  resync     q  quit
+    p  save point (nero_cli waypoint JSON)
+    t  save STATION (pose + tag snapshot if --camera sees one)
+    a  set APPROACH of the last station = current pose (drive down first)
+    r  path record on/off     e  episode record on/off
+    g  gripper open/close (--gripper)
+    v  print the tags the camera sees (+ correction toward the last station)
+  calibration wizards — results go to src/data/nero_setup.json, no code edits:
+    m  MOUSE MAP: arm moves 1.5 cm along each TCP axis, you push the puck that way
+    c  CAMERA: with a tag in view, ±2 cm / ±6° moves → T_tool_cam
+    k  IMU MOUNT: arm tilts ±4° by itself (~8 s) → R_tool_imu
+    i  IMU LEVEL: tool / gripped plate resting on a flat surface NOW → level reference
+
+Run
+    sudo bash .venv/lib/python3.10/site-packages/pyAgxArm/scripts/linux/can_activate.sh can0 1000000
+    python src/teleop/spacemouse_teleop.py --can can0 --fw v112 \
+        --imu /dev/ttyUSB0 --camera --tag-size 0.03 --gripper
+    python src/teleop/spacemouse_teleop.py --dry-run               # no arm, real mouse
+    python src/teleop/spacemouse_teleop.py --dry-run --synthetic-mouse --seconds 5
+    python src/teleop/spacemouse_teleop.py --calib                 # puck axes
+    python src/teleop/spacemouse_teleop.py --arm piper --can can0 --v-lin 0.05   # Piper
+    python src/teleop/spacemouse_teleop.py --arm piper --dry-run
+
+SAFETY: the arm moves as soon as the puck is touched. Start with --v-lin 0.05.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import math
+import os
+import select
+import sys
+import termios
+import time
+import tty
+from dataclasses import dataclass, field
+
+import numpy as np
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SRC = os.path.dirname(_HERE)
+for _d in (_HERE, os.path.join(_SRC, "orientation_constrained_nero_ctrl"),
+           os.path.join(_SRC, "nero_ctrl"), os.path.join(_SRC, "demo")):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+
+from nero_stream import (NeroStreamer, StreamConfig, FakeRobot, orthonormalize,  # noqa: E402
+                         rpy_of, exp_rot, log_rot, make_T, inv_T)
+import arm_models  # noqa: E402
+import wt901c  # noqa: E402
+import calib_wizards as cw  # noqa: E402
+from setup_store import Setup, setup_path  # noqa: E402
+
+DATA_DIR = os.path.join(_SRC, "data")
+PATHS_DIR = os.path.join(DATA_DIR, "paths")
+EPISODES_DIR = os.path.join(DATA_DIR, "episodes")
+IMU_CALIB_DEFAULT = os.path.join(DATA_DIR, "imu_calib.json")
+
+# Mouse (ROS: fwd, left, up) → TCP axes; columns = TCP-frame images of the three
+# puck axes. Default for level_path's YAW_REF pose (arm along base +Z, gripper
+# down, container-up = TCP -x): fwd = TCP -y, left = TCP +z, up = TCP -x.
+M_TOOL_FROM_MOUSE = np.array([[0.0, 0.0, -1.0],
+                              [-1.0, 0.0, 0.0],
+                              [0.0, 1.0, 0.0]])
+# D405 on the tool: camera (OpenCV x right, y down, z fwd) in the TCP frame.
+# Measure from the CAD / with a ruler; 1-2 cm / few degrees of error is fine
+# (teach-by-showing cancels it). Default: looking along the tool's down axis.
+T_TOOL_CAM_DEFAULT = np.array([[0.0, 0.0, 1.0, 0.00],
+                               [1.0, 0.0, 0.0, 0.06],
+                               [0.0, 1.0, 0.0, 0.00],
+                               [0.0, 0.0, 0.0, 1.0]])
+
+
+@dataclass
+class TeleopConfig:
+    v_lin_max: float = 0.15
+    v_ang_max: float = 0.6
+    a_lin_max: float = 0.6
+    a_ang_max: float = 2.5
+    fine_scale: float = 0.2
+    deadband: float = 0.06
+    expo: float = 1.6
+    level_rate: float = 0.4           # rad/s glide when entering LOCK (halved 2026-12-01: gentler levelling)
+    M: np.ndarray = field(default_factory=lambda: M_TOOL_FROM_MOUSE.copy())
+    frame: str = "tool"
+    imu_gain: float = 1.0
+    imu_max_deg: float = 6.0
+    imu_rate_dps: float = 1.5         # max rate of change of the IMU correction [deg/s] (halved 2026-12-01)
+    imu_deadband_deg: float = 0.0     # LevelController: ignore tilts below this
+    imu_v_gate: float = 0.03          # integrate only below these speeds [m/s, rad/s]
+    imu_w_gate: float = 0.15
+    imu_loop: bool = False            # real-time IMU leveling correction (off: FK only, IMU calibrates/monitors)
+    imu_mode: str = "continuous"      # "continuous": integrate whenever still in LOCK; "checkpoint": only at level_checkpoint()
+    imu_cp_gain: float = 2.0          # checkpoint: integrator gain [1/s] while levelling
+    imu_cp_tol_deg: float = 0.15      # checkpoint: done when the tilt stays below this for imu_cp_hold_s
+    imu_cp_hold_s: float = 0.3
+    imu_cp_timeout_s: float = 2.5
+    hold_release_m: float = 0.04      # IMU hold (hover / d / g / u) is released once the puck has driven this far from the hover
+
+
+# ----------------------------------------------------------------------------
+def _shape(u, deadband, expo):
+    u = np.clip(np.asarray(u, float), -1.0, 1.0)
+    mag = np.abs(u)
+    out = np.where(mag > deadband, (mag - deadband) / (1.0 - deadband), 0.0)
+    return np.sign(u) * out ** expo
+
+
+def _slew(v, v_des, a_max, dt):
+    return v + np.clip(v_des - v, -a_max * dt, a_max * dt)
+
+
+# ---- inputs ------------------------------------------------------------------
+class SpaceMouse:
+    """pyspacemouse wrapper that survives a USB drop-out: when the hidraw read
+    fails (cable knocked, port reset -> "Failed to read from HID device: -1")
+    read() returns (None, None) — the teleop treats that as "puck released" and
+    stops — and the device is re-opened in the background every 0.5 s."""
+
+    REOPEN_EVERY = 0.5
+
+    def __init__(self, device=None):
+        import pyspacemouse  # noqa: WPS433
+        self._psm, self._device_name = pyspacemouse, device
+        self.dev = self._open()
+        if not self.dev:
+            raise RuntimeError("SpaceMouse not found (udev hidraw rule / cable?)")
+        self.last_t = time.monotonic()
+        self._last_dev_t = None
+        self._lost_since = None
+        self._next_reopen = 0.0
+        self.n_reconnects = 0
+
+    def _open(self):
+        try:
+            return self._psm.open(device=self._device_name, nonblocking=True,
+                                  axis_convention=self._psm.AxisConvention.ROS)
+        except Exception:  # noqa: BLE001  (no device yet / still re-enumerating)
+            return None
+
+    def _lose(self, err):
+        if self._lost_since is None:
+            self._lost_since = time.monotonic()
+            print(f"\n[teleop] SpaceMouse lost ({err.__class__.__name__}: {err}) — holding; "
+                  "re-opening every 0.5 s (check the USB cable / port)")
+        self.close()
+        self.dev = None
+        self._next_reopen = time.monotonic() + self.REOPEN_EVERY
+
+    def _try_reopen(self):
+        now = time.monotonic()
+        if now < self._next_reopen:
+            return
+        self._next_reopen = now + self.REOPEN_EVERY
+        dev = self._open()
+        if dev:
+            self.dev, self._last_dev_t = dev, None
+            self.n_reconnects += 1
+            print(f"[teleop] SpaceMouse back after {now - self._lost_since:.1f} s "
+                  f"(reconnect #{self.n_reconnects})")
+            self._lost_since = None
+
+    def read(self):
+        if self.dev is None:
+            self._try_reopen()
+            return None, None
+        try:
+            s = self.dev.read()
+        except Exception as e:  # noqa: BLE001  HIDException / OSError when the USB device vanished
+            self._lose(e)
+            return None, None
+        if s is None:
+            return None, None
+        if s.t != self._last_dev_t:
+            self._last_dev_t, self.last_t = s.t, time.monotonic()
+        return np.array([s.x, s.y, s.z, s.roll, s.pitch, s.yaw], float), list(s.buttons)
+
+    @property
+    def connected(self):
+        return self.dev is not None
+
+    def close(self):
+        try:
+            if self.dev is not None:
+                self.dev.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+class SyntheticMouse:
+    def __init__(self, period=4.0):
+        self.t0 = self.last_t = time.monotonic()
+        self.period = period
+
+    def read(self):
+        t = time.monotonic() - self.t0
+        w = 2 * math.pi / self.period
+        self.last_t = time.monotonic()
+        return np.array([0.6 * math.sin(w * t), 0.4 * math.sin(w * t / 2), 0.3 * math.cos(w * t),
+                         0.0, 0.0, 0.5 * math.sin(w * t / 3)]), [0, 0]
+
+    def close(self):
+        pass
+
+
+class RawKeys:
+    def __init__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.old = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None and self.old is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def poll(self):
+        if self.fd is None:
+            return None
+        r, _, _ = select.select([sys.stdin], [], [], 0)
+        return sys.stdin.read(1) if r else None
+
+
+# ---- recorder ----------------------------------------------------------------
+class Recorder:
+    def __init__(self, directory, prefix, meta):
+        os.makedirs(directory, exist_ok=True)
+        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.base = os.path.join(directory, f"{prefix}_{ts}")
+        self.meta = dict(meta, started=ts)
+        self.rows = []
+
+    def add(self, **row):
+        self.rows.append(row)
+
+    def save(self):
+        if not self.rows:
+            return None
+        cols = {k: np.array([r[k] for r in self.rows]) for k in self.rows[0]}
+        np.savez_compressed(self.base + ".npz", **cols)
+        with open(self.base + ".json", "w", encoding="utf-8") as f:
+            json.dump(dict(self.meta, n=len(self.rows),
+                           duration_s=float(cols["t"][-1] - cols["t"][0])), f, indent=2)
+        return self.base + ".npz"
+
+
+# ---- gripper -----------------------------------------------------------------
+class Gripper:
+    """AgxGripper through pyAgxArm (Nero and Piper). Width mode; the full-open
+    width comes from the teaching-pendant parameter when it is set."""
+
+    DEFAULT_MAX_WIDTH_M = 0.07
+
+    def __init__(self, robot, open_m=None, closed_m=0.0, force=3.0):
+        self.effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
+        self.mode = "width"
+        if open_m is None:
+            open_m = self.DEFAULT_MAX_WIDTH_M
+            try:
+                param = self.effector.get_gripper_teaching_pendant_param()
+                if param is not None and param.msg.max_range_config:
+                    open_m = float(param.msg.max_range_config)
+            except Exception:  # noqa: BLE001
+                pass
+        self.open_m, self.closed_m, self.force = open_m, closed_m, force
+        self.is_open = True
+
+    def set(self, open_):
+        self.effector.move_gripper_m(self.open_m if open_ else self.closed_m, self.force)
+        self.is_open = bool(open_)
+
+    def toggle(self):
+        self.set(not self.is_open)
+
+
+# ----------------------------------------------------------------------------
+class SpaceMouseTeleop:
+    def __init__(self, streamer: NeroStreamer, mouse, cfg: TeleopConfig, keys,
+                 imu=None, level: wt901c.ImuLevel | None = None, imu_calib_path=None,
+                 camera=None, detector=None, tag_size=0.03, T_tool_cam=None,
+                 gripper=None, source="spacemouse", hud=True, setup: Setup | None = None, auto_up=True):
+        self.s, self.mouse, self.cfg, self.keys = streamer, mouse, cfg, keys
+        self.setup = setup
+        self.auto_up = auto_up          # let the IMU MOUNT wizard (k) correct the world-up axis
+        self.pre_back, self.pre_up = 0.0, 0.0     # b / 1-9: 0 = straight to the taught hover, then align (like a replayed route); --pre-back/--pre-up add an approach offset
+        self.hover_m = 0.015                      # h/j: lift this much (world up) to read the tag, then save
+        self.hover_back_m = 0.0                   # h/j: ... and back this much (horizontal, opposite the tool forward axis)
+        self.transit_m = 0.15                     # b/1-9: fly this high above the higher of start/goal (None = joint move)
+        self.path_rec = None                      # {"from": st_name, "t0": t, "t": [], "q": []} while recording a transit
+        self.level_frozen = False                 # IMU loop held (after tag alignment, through d / g / u)
+        self.yaw_locked = False                   # y: ignore all puck rotation (orientation fully held)
+        self.yaw_lock_on_hold = True              # also while the IMU hold is on (rack: grasp, lift, lower)
+        self.replay_speed = 3.0                   # raw replay speed-up (only with replay_smooth = False)
+        self.replay_smooth = True                 # replay the smoothed, re-timed version of the recorded drive
+        self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 0.25, 0.5
+        self.depth_guard = None                   # set in main when the camera worker is present
+        self.elbow_joint = 3                      # , . : null-space nudge on this joint (1-based) = elbow swivel
+        self.elbow_rate = 0.4                     # rad/s while a key is held (terminal key repeat)
+        self.imu, self.level, self.imu_calib_path = imu, level, imu_calib_path
+        # IMU closed loop: OFF by default — the IMU calibrates the FK level (i / k) and is shown in
+        # the HUD; control uses FK only. --imu-loop turns the real-time correction back on.
+        self.imu_loop = bool(cfg.imu_loop)
+        self.imu_mode = cfg.imu_mode if self.imu_loop else "off"
+        self._cp_running = False                  # a level_checkpoint() is integrating right now
+        self.n_checkpoints = 0
+        self.level_ctrl = (wt901c.LevelController(level, cfg.imu_gain, cfg.imu_max_deg, rate_max_dps=cfg.imu_rate_dps,
+                                                  v_gate=cfg.imu_v_gate, w_gate=cfg.imu_w_gate, deadband_deg=cfg.imu_deadband_deg)
+                           if (self.imu_loop and imu is not None and level is not None) else None)
+        self.camera, self.detector, self.tag_size = camera, detector, tag_size
+        self.T_tool_cam = T_TOOL_CAM_DEFAULT if T_tool_cam is None else np.asarray(T_tool_cam, float)
+        self.gripper = gripper
+        self.source, self.hud = source, hud
+        # tool axis that must point up when level. Nominal: the puck's "up" column of the
+        # mouse map. Once the IMU level reference exists (i after k), the IMU-measured axis
+        # replaces it so the FK-based LOCK target coincides with "flat as it rested".
+        self.a_up_nominal = cfg.M @ np.array([0.0, 0.0, 1.0])
+        self.a_up_nominal /= np.linalg.norm(self.a_up_nominal)
+        self.a_up_tool = self.a_up_nominal.copy()
+        if self.level is not None:
+            if setup is not None and setup.imu_calibrated and getattr(level, "a_up_tool", None) is not None:
+                self.a_up_tool = np.asarray(level.a_up_tool, float) / np.linalg.norm(level.a_up_tool)
+            self.level.a_up_tool = self.a_up_tool.copy()
+
+        self.v = np.zeros(6)
+        self.locked = True
+        self.fine = False
+        self._fine_key = False
+        self.hold = False
+        self.buttons_prev = [0, 0]
+        self.episode = self.path = None
+        self.last_station = None
+        self.n_stations = 0
+        self._last_pick = None
+        self.quit = False
+        self.n_overrun = 0
+        self.n_reject_run = 0                     # consecutive IK rejections (deadlock watchdog)
+        self._digit_buf, self._digit_t = "", 0.0  # multi-digit tag id entry
+        self._recent_p = []                       # last ~10 s of TCP positions (insertion-axis estimate for h / j)
+        self._sat_since, self._sat_warned = 0.0, 0.0
+        self.n_deadlocks = 0
+        self._last_hud = 0.0
+        self._last_overlay = 0.0
+        self._last_tags = {}
+        self.s.on_resync = self._after_resync
+        self._sync_target()
+
+    # ---- target bookkeeping -------------------------------------------------
+    @property
+    def p(self):
+        return self.s.p
+
+    @property
+    def R(self):
+        return self.s.R
+
+    def _level_filter(self, R, v_lin, v_ang, dt):
+        if self.imu_mode == "checkpoint" and not self._cp_running:
+            # between checkpoints the correction is held (folded into the target after each one);
+            # keep the HUD tilt fresh
+            t = self.level.tilt_deg(self.imu.latest()) if self.level is not None else None
+            if t is not None:
+                self.level_ctrl.last_tilt_deg = t
+            self.level_ctrl.active = False
+            return self.level_ctrl.R_corr @ R
+        # anti-windup: only when the IK has been rejecting for a while (not on a single miss) stop
+        # integrating and unwind the correction gently, so a demand the wrist cannot meet cannot lock
+        # every move — single rejections leave the correction untouched (no flicker)
+        if self.n_reject_run >= 20:
+            rv = log_rot(self.level_ctrl.R_corr)
+            self.level_ctrl.R_corr = exp_rot(0.97 * rv)
+            return self.level_ctrl.R_corr @ R
+        R_out = self.level_ctrl.update(self.imu.latest(), R, v_lin, v_ang, dt)
+        if self.level_ctrl.saturated:
+            self._sat_since = self._sat_since or time.monotonic()
+            if time.monotonic() - self._sat_since > 3.0 and time.monotonic() - self._sat_warned > 10.0:
+                self._sat_warned = time.monotonic()
+                print(f"[teleop] IMU correction saturated at {self.cfg.imu_max_deg:.0f}° for 3 s while the IMU still reports "
+                      f"{self.level_ctrl.last_tilt_deg:.1f}° tilt — the IMU reference/mount no longer matches the arm "
+                      "(IMU moved on the tool?). Re-do i (tool FLAT on the table) then k.")
+        else:
+            self._sat_since = 0.0
+        return R_out
+
+    def level_checkpoint(self, why="", force=False):
+        """Level the tool on the IMU once, now, while standing still: run the IMU integrator (gain
+        imu_cp_gain) until the tilt stays under imu_cp_tol_deg for imu_cp_hold_s (or imu_cp_timeout_s),
+        fold the correction into the target and stop. Called at the hover after a station move and
+        right before a descent (--imu-checkpoint), or by key L (force: also in FREE / while the loop
+        is held). Returns the final tilt [deg] or None when nothing could be measured."""
+        if self.level_ctrl is None or self.imu is None or self.level is None or self.level.u_ref_imu is None:
+            if force:
+                print("[level] checkpoint needs --imu-loop/--imu-checkpoint and an IMU level reference (i)")
+            return None
+        if not force and not self.locked:
+            return None
+        self.v[:] = 0.0
+        ctrl = self.level_ctrl
+        saved = (ctrl.gain, ctrl.deadband_deg, self.s.R_filter)
+        ctrl.gain, ctrl.deadband_deg = self.cfg.imu_cp_gain, 0.0
+        self._cp_running = True
+        self.s.R_filter = self._level_filter
+        t0 = time.monotonic()
+        tilt0 = self.level.tilt_deg(self.imu.latest())
+        tilt, ok_since, n_static = None, None, 0
+        try:
+            while time.monotonic() - t0 < self.cfg.imu_cp_timeout_s:
+                self.s.track(self.s.p, self.s.R)           # v = 0 → the controller integrates when the IMU is still
+                self.s.update_measurement()
+                if ctrl.active:
+                    n_static += 1
+                tilt = ctrl.last_tilt_deg
+                if tilt is not None and tilt < self.cfg.imu_cp_tol_deg:
+                    ok_since = ok_since or time.monotonic()
+                    if time.monotonic() - ok_since >= self.cfg.imu_cp_hold_s:
+                        break
+                else:
+                    ok_since = None
+                time.sleep(self.s.dt)
+        finally:
+            corr = math.degrees(float(np.linalg.norm(log_rot(ctrl.R_corr))))
+            if not self.locked or self.level_frozen:
+                # FREE (no FK re-levelling) or attitude hold (hover → d → g → u): the trim can live in the
+                # target itself, where wizards see it
+                self.s.R = orthonormalize(ctrl.R_corr @ self.s.R)
+                ctrl.reset()
+            # LOCK driving: the trim stays in R_corr; _level_filter applies it to every command, so the FK
+            # re-levelling of the target does not erase it
+            ctrl.gain, ctrl.deadband_deg = saved[0], saved[1]
+            self.s.R_filter = self._level_filter if self.locked else saved[2]
+            self._cp_running = False
+        self.n_checkpoints += 1
+        dt_s = time.monotonic() - t0
+        if n_static == 0:
+            print(f"[level] checkpoint{(' ' + why) if why else ''}: IMU never reported 'still' in {dt_s:.1f} s — no correction "
+                  f"(tilt {tilt0 if tilt0 is None else round(tilt0, 2)}°)")
+        else:
+            print(f"[level] checkpoint{(' ' + why) if why else ''}: tilt {tilt0:.2f}° → {tilt:.2f}° in {dt_s:.1f} s, "
+                  f"attitude corrected {corr:.2f}°" + ("" if (tilt is not None and tilt < self.cfg.imu_cp_tol_deg) else "  (timeout)"))
+        return tilt
+
+    def _freeze_level(self, why=""):
+        """Hold the IMU leveling loop: fold the accumulated correction into the
+        target (no jump) and stop integrating. Used from the tag-aligned hover
+        pose through descend / grip / lift, so contact with a jig cannot be
+        'corrected' into a fight."""
+        if self.level_frozen:
+            return
+        if self.level_ctrl is not None and self.imu_mode == "checkpoint":
+            pass                                  # trim stays in R_corr (constant) — nothing integrates anyway
+        elif self.level_ctrl is not None:
+            self.s.R = orthonormalize(self.level_ctrl.R_corr @ self.s.R)
+            self.level_ctrl.reset()
+            self.s.R_filter = None
+            print(f"[teleop] IMU leveling HELD{(' — ' + why) if why else ''}")
+        self.level_frozen = True                  # also: attitude hold (yaw lock, no re-leveling) during d / g / u
+        self._hold_p = self.p.copy()              # where the hold began: driving > hold_release_m away releases it
+
+    def _release_level(self, why=""):
+        if not self.level_frozen:
+            return
+        self.level_frozen = False
+        if self.level_ctrl is not None:
+            print(f"[teleop] IMU leveling resumed{(' — ' + why) if why else ''}")
+
+    def _sync_target(self, fold=True):
+        """Refresh the teleop target. fold=True: the IMU correction accumulated so far is folded
+        into the target before the controller restarts from zero, so the commanded attitude does
+        not jump; fold=False after a streamer re-sync (the target is already the measured pose)."""
+        self.v[:] = 0.0
+        if self.level_ctrl and self.imu_mode == "checkpoint":
+            # wizards fold the trim at their start (_wizard_begin); whatever is left here belongs to a target
+            # that is being re-derived from the arm (re-sync / joint move) → drop it, never fold a stale trim
+            self.level_ctrl.reset()
+        elif self.level_ctrl and not self.level_frozen:
+            if fold:
+                self.s.R = orthonormalize(self.level_ctrl.R_corr @ self.s.R)
+            self.level_ctrl.reset()
+        self._f0 = self._horizontal_forward(self.R)       # yaw reference for the HUD
+        tilt = self._tilt(self.R)
+        if self.locked and tilt > math.radians(10):
+            self.locked = False
+            print(f"[teleop] tool is {math.degrees(tilt):.1f} deg off level — starting in FREE "
+                  "(press l to lock; it glides level)")
+        print(f"[teleop] synced: p={np.round(self.p, 3)} rpy={np.round(np.degrees(rpy_of(self.R)), 1)} "
+              f"deg  mode={'LOCK' if self.locked else 'FREE'}")
+
+    def _after_resync(self):
+        self._sync_target(fold=False)
+
+    def _tilt(self, R):
+        b = R @ self.a_up_tool
+        return math.acos(max(-1.0, min(1.0, float(b @ self.s.up))))
+
+    def _horizontal_forward(self, R):
+        f = R @ (self.cfg.M @ np.array([1.0, 0.0, 0.0]))
+        f = f - self.s.up * float(f @ self.s.up)
+        n = np.linalg.norm(f)
+        return f / n if n > 1e-6 else None
+
+    def _yaw_deg(self):
+        f = self._horizontal_forward(self.R)
+        if f is None or getattr(self, "_f0", None) is None:
+            return float("nan")
+        return math.degrees(math.atan2(float(np.cross(self._f0, f) @ self.s.up), float(self._f0 @ f)))
+
+    # ---- one cycle ------------------------------------------------------------
+    def step(self, dt, t_now):
+        cfg = self.cfg
+        axes, buttons = self.mouse.read()
+        if axes is None or (time.monotonic() - self.mouse.last_t) > 0.25 and np.any(np.abs(axes) > 0.02):
+            axes = np.zeros(6)                      # device gone → stop, don't coast
+        if buttons is None:
+            buttons = self.buttons_prev
+        self._handle_buttons(buttons)
+        self._handle_keys()
+        if self.quit:
+            return
+        if not self.s.update_measurement(t_now):
+            return                                  # resynced this cycle
+
+        # puck → desired twist (base frame)
+        u = _shape(axes, cfg.deadband, cfg.expo)
+        if self.hold:
+            u[:] = 0.0
+        scale = cfg.fine_scale if self.fine else 1.0
+        v_in, w_in = u[:3] * cfg.v_lin_max * scale, u[3:] * cfg.v_ang_max * scale
+        if cfg.frame == "tool":
+            v_des, w_des = self.R @ (cfg.M @ v_in), self.R @ (cfg.M @ w_in)
+        else:
+            v_des, w_des = cfg.M @ v_in, cfg.M @ w_in
+        if self.locked:
+            w_des = self.s.up * float(w_des @ self.s.up)
+        if self.yaw_locked or (self.yaw_lock_on_hold and self.level_frozen):
+            w_des[:] = 0.0                          # orientation fully held: no twist either
+            self.v[3:] = 0.0                        # and no coasting of an earlier twist
+        self.v[:3] = _slew(self.v[:3], v_des, cfg.a_lin_max, dt)
+        self.v[3:] = _slew(self.v[3:], w_des, cfg.a_ang_max, dt)
+
+        # integrate the target
+        p_new = self.p + self.v[:3] * dt
+        R_new = exp_rot(self.v[3:] * dt) @ self.R
+        # the hold is for the hover → d → g → u sequence; once you drive away from the hover with the puck
+        # the IMU loop comes back on its own (otherwise the attitude drifts until the next u / s)
+        if (self.level_frozen and getattr(self, "_hold_p", None) is not None
+                and float(np.linalg.norm(p_new - self._hold_p)) > self.cfg.hold_release_m):
+            self._release_level(f"drove {np.linalg.norm(p_new - self._hold_p)*1e2:.0f} cm from the hover")
+        if self.locked and not self.level_frozen:
+            R_new = self._level_step(R_new, dt)
+        R_new = orthonormalize(R_new)
+
+        # IMU closed-loop leveling is the streamer's orientation filter (LOCK only)
+        self.s.R_filter = (self._level_filter if (self.level_ctrl is not None and self.locked
+                                                  and (not self.level_frozen or self.imu_mode == "checkpoint"))
+                           else None)
+        imu_row = None
+        if self.imu is not None:
+            smp = self.imu.latest()
+            tilt = self.level.tilt_deg(smp) if self.level else None
+            imu_row = dict(imu_accel=smp.accel.copy(), imu_gyro=smp.gyro.copy(),
+                           imu_angle=smp.angle.copy(), imu_tilt_deg=np.nan if tilt is None else tilt)
+
+        ok = self.s.track(p_new, R_new)
+        if ok:
+            self._recent_p.append(self.s.p.copy())
+            if len(self._recent_p) > 1000:
+                del self._recent_p[:500]
+        if self.path_rec is not None and (not self.path_rec["t"] or t_now - self.path_rec["t"][-1] >= 0.05):
+            self.path_rec["t"].append(t_now)                       # 20 Hz joint trajectory of your drive
+            self.path_rec["q"].append(self.s.q_cmd.copy())
+        self.n_reject_run = self.n_reject_run + 1 if not ok else 0
+        if self.n_reject_run >= 50:
+            # 0.5 s of nothing but rejections: the target has become unreachable from here (joint
+            # limit / wound-up correction / level demand). Do what a restart does: target := the
+            # arm's actual pose, IMU correction := 0, velocity := 0 — then the puck works again.
+            self.n_deadlocks += 1
+            self.n_reject_run = 0
+            print(f"[teleop] IK deadlock ({self.s.last_reject}) — re-synced the target to the arm "
+                  f"(#{self.n_deadlocks}); if it repeats here, use , . to turn the elbow or l for FREE")
+            if self.level_ctrl is not None:
+                self.level_ctrl.reset()
+            self.resync()
+            return
+        if not ok:
+            self.v *= 0.5
+            if self.s.n_ik_fail % 50 == 1:
+                print(f"[teleop] IK rejected ({self.s.last_reject}) — holding")
+
+        if self.episode is not None or self.path is not None:
+            row = dict(t=t_now, q_cmd=self.s.q_cmd.copy(), q_meas=self.s.q_meas.copy(),
+                       p=self.p.copy(), rpy=np.array(rpy_of(self.R)), R=self.R.ravel().copy(),
+                       R_sent=self.s.R_sent.ravel().copy(), mouse=axes.copy(), v_base=self.v.copy(),
+                       locked=int(self.locked), fine=int(self.fine),
+                       buttons=np.array(list(buttons)[:2] + [0, 0], int)[:2], ik_ok=int(ok),
+                       gripper_open=int(self.gripper.is_open) if self.gripper else -1)
+            if imu_row:
+                row.update(imu_row)
+            if self.episode is not None:
+                self.episode.add(**row)
+            if self.path is not None:
+                self.path.add(**row)
+        if self.hud and t_now - self._last_hud > 1.0:
+            self._last_hud = t_now
+            self._print_hud()
+        if self.camera is not None and hasattr(self.camera, "latest") and t_now - self._last_overlay > 0.2:
+            self._last_overlay = t_now
+            self._update_overlay(self.camera.latest())
+
+    def _level_step(self, R, dt):
+        b = R @ self.a_up_tool
+        c = max(-1.0, min(1.0, float(b @ self.s.up)))
+        tilt = math.acos(c)
+        if tilt < 1e-6:
+            return R
+        axis = np.cross(b, self.s.up)
+        n = np.linalg.norm(axis)
+        if n < 1e-9:
+            axis = np.cross(self.s.up, [0.0, 0.0, 1.0])
+            if np.linalg.norm(axis) < 1e-6:
+                axis = np.cross(self.s.up, [0.0, 1.0, 0.0])
+            n = np.linalg.norm(axis)
+        return exp_rot(axis / n * min(tilt, self.cfg.level_rate * dt)) @ R
+
+    def _print_hud(self):
+        parts = [f"{'LOCK' if self.locked else 'FREE'}{'/fine' if self.fine else ''}",
+                 f"p={np.round(self.p, 3)}", f"yaw={self._yaw_deg():+.1f}"]
+        if self.level_ctrl and self.level_ctrl.last_tilt_deg is not None:
+            corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
+            parts.append(f"imu tilt={self.level_ctrl.last_tilt_deg:.2f}° corr={corr:.2f}°"
+                         f"{'*' if self.level_ctrl.active else ''}{' SAT' if self.level_ctrl.saturated else ''}"
+                         + (" (checkpoint; L)" if self.imu_mode == "checkpoint" else ""))
+        elif self.imu is not None and self.level is not None and self.level.u_ref_imu is not None:
+            t = self.level.tilt_deg(self.imu.latest())
+            parts.append((f"imu tilt={t:.2f}° (ref set; LOCK to correct)" if self.imu_loop else f"imu tilt={t:.2f}° (monitor)")
+                         if t is not None else f"imu {self.imu.rate_hz():.0f} Hz (no sample)")
+        if self.imu is not None and self.level is not None:
+            smp = self.imu.latest()
+            age = time.monotonic() - smp.t_accel if smp.t_accel else float("inf")
+            if not getattr(self.imu, "connected", True):
+                parts.append("IMU LOST (USB) — reconnecting")
+            elif age > 1.0:
+                parts.append(f"IMU STALE {age:.0f}s")
+            elif not self.level.static:
+                parts.append("IMU moving")
+        elif self.imu is not None:
+            parts.append(f"imu {self.imu.rate_hz():.0f} Hz (NOT calibrated: i flat on table, then k)")
+        if self._last_tags:
+            parts.append("tags " + ",".join(str(k) for k in self._last_tags))
+        if not getattr(self.mouse, "connected", True):
+            parts.append("PUCK LOST (USB) — holding")
+        if self.gripper is not None and hasattr(self.gripper, "status_line"):
+            parts.append(self.gripper.status_line)
+        if self.level_frozen:
+            parts.append("IMU HELD" if self.level_ctrl is not None else "ATTITUDE HOLD")
+        if self.yaw_locked or (self.yaw_lock_on_hold and self.level_frozen):
+            parts.append("YAW-LOCK")
+        if self.path_rec is not None and self.path_rec["t"]:
+            parts.append(f"REC drive from {self.path_rec['from']} {self.path_rec['t'][-1]-self.path_rec['t'][0]:.0f}s")
+        print("[hud] " + "  ".join(parts))
+
+    # ---- UI ----------------------------------------------------------------
+    def _handle_buttons(self, buttons):
+        b = list(buttons) + [0, 0]
+        self.fine = bool(b[0]) or self._fine_key
+        if b[1] and not self.buttons_prev[1]:
+            self.toggle_lock()
+        self.buttons_prev = b[:2]
+
+    def _commit_digits(self):
+        """Act on the collected digits: '0' = list stations, else go to the station of that tag id."""
+        import stations as stn  # noqa: WPS433
+        buf, self._digit_buf = self._digit_buf, ""
+        print()
+        tid = int(buf)
+        if tid == 0:
+            names = stn.list_stations()
+            print("[teleop] stations: " + (", ".join(
+                f"{n} (tags {', '.join(str(a.tag_id) for a in stn.Station.load(n).all_anchors) or '-'})" for n in names)
+                if names else "none"))
+            return
+        hits = [n for n in stn.list_stations() if n.endswith(f"_{tid}")]
+        if not hits:
+            print(f"[teleop] no station for tag {tid} (saved: {', '.join(stn.list_stations()) or 'none'})")
+            return
+        if len(hits) > 1:
+            print(f"[teleop] tag {tid} has several stations {hits} — using {hits[0]}")
+        self.go_back_to_station(hits[0])
+
+    def _handle_keys(self):
+        if self.keys is None:
+            return
+        if self._digit_buf and time.monotonic() - self._digit_t > 0.6:
+            self._commit_digits()
+        k = self.keys.poll()
+        if not k:
+            return
+        actions = {"l": self.toggle_lock, "s": self.resync, "p": self.save_point,
+                   "t": self.save_station, "a": self.set_approach,
+                   "r": lambda: self.toggle_record("path"), "e": lambda: self.toggle_record("episode"),
+                   "g": self.gripper_toggle, "i": self.imu_set_level, "k": self.imu_fit_mount,
+                   "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
+                   "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
+                   "w": self.save_mid, "d": self.descend, "u": self.lift,
+                   "L": lambda: self.level_checkpoint("(key L)", force=True)}
+        if k in actions:
+            actions[k]()
+        elif k in "0123456789":
+            # multi-digit tag ids: digits are collected for 0.6 s (or until Enter), then acted on
+            self._digit_buf += k
+            self._digit_t = time.monotonic()
+            print(f"\r[teleop] tag {self._digit_buf}_  (Enter = go, or wait)      ", end="", flush=True)
+        elif k in "\r\n":
+            if self._digit_buf:
+                self._commit_digits()
+        elif k in "[]":
+            if self.gripper is None or not hasattr(self.gripper, "jog"):
+                print("[teleop] gap jog needs the XL430 gripper (--xl430)")
+            else:
+                self.gripper.jog(-5.0 if k == "[" else 5.0)
+        elif k in ",.":
+            self.nudge_elbow(-1.0 if k == "," else 1.0)
+        elif k == "y":
+            self.yaw_locked = not self.yaw_locked
+            print(f"[teleop] yaw lock {'ON — orientation fully held, puck twist ignored' if self.yaw_locked else 'OFF'}")
+        elif k == "n":
+            self.set_posture_pref()
+        elif k == "N":
+            self.set_posture_pref(reset=True)
+        elif k == "f":
+            self._fine_key = not self._fine_key
+            print(f"[teleop] fine mode {'ON' if self._fine_key else 'OFF'}")
+        elif k == " ":
+            self.hold = not self.hold
+            print(f"[teleop] {'HOLD' if self.hold else 'resume'}")
+        elif k == "q":
+            self.quit = True
+
+    def resync(self):
+        self._release_level("resync")
+        self.s.resync()                      # the streamer calls on_resync → _sync_target
+
+    def nudge_elbow(self, sign):
+        """, / . : swing the elbow through the null space (TCP pose stays). Hold the
+        key — the terminal repeats it. Direction depends on the arm's configuration."""
+        if self.s.n <= 6:
+            print("[teleop] elbow nudge needs a 7-DoF arm")
+            return
+        d = np.zeros(self.s.n)
+        d[self.elbow_joint - 1] = sign
+        self.s.nudge_null(d, rate=self.elbow_rate, seconds=0.25)
+        q = self.s.q_cmd
+        print(f"\r[teleop] elbow {'-' if sign < 0 else '+'}  j{self.elbow_joint}={math.degrees(q[self.elbow_joint-1]):+.0f}°  "
+              f"(q={np.round(np.degrees(q)).astype(int).tolist()})      ", end="")
+
+    def set_posture_pref(self, reset=False):
+        """n: from now on the free (null-space) motion drifts toward THIS posture
+        instead of the joint mid-range — saved in the setup file. N: back to mid-range."""
+        if reset:
+            self.s.set_pref(None)
+            if self.setup and "q_pref" in self.setup.d:
+                self.setup.d.pop("q_pref")
+                self.setup.save()
+            print("[teleop] posture preference reset to joint mid-range")
+            return
+        self.s.set_pref(self.s.q_cmd)
+        if self.setup:
+            self.setup.set("q_pref", self.s.q_cmd, "posture preference (n)")
+        print(f"[teleop] posture preference := current joints {np.round(np.degrees(self.s.q_cmd)).astype(int).tolist()} "
+              f"— the elbow will settle here (drift {self.s.cfg.ns_rate:.2f} rad/s); saved")
+
+    def toggle_lock(self):
+        if self.locked and self.level_ctrl is not None:
+            # fold the IMU correction into the target so FREE starts without a jump
+            self.s.R = orthonormalize(self.level_ctrl.R_corr @ self.s.R)
+            self.level_ctrl.reset()
+            self.s.R_filter = None
+        self.locked = not self.locked
+        self.level_frozen = False
+        print(f"[teleop] mode → {'LOCK (roll/pitch 0, yaw only)' if self.locked else 'FREE (6 DoF)'}")
+
+    def gripper_toggle(self):
+        if self.gripper is None:
+            print("[teleop] no gripper (--gripper)")
+            return
+        self.gripper.toggle()
+        print(f"[teleop] gripper → {'OPEN' if self.gripper.is_open else 'GRIP/CLOSE'}")
+
+    # ---- saving ---------------------------------------------------------------
+    def save_point(self):
+        """Waypoint JSON. Uses the repo's nero_cli format when nero_ctrl is
+        importable, otherwise a plain JSON with the same fields."""
+        name = "sm_" + _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        pose6 = list(self.p) + list(rpy_of(self.R))
+        try:
+            import waypoints as wpm  # noqa: WPS433
+            rec = wpm.make_waypoint(name, description="spacemouse teleop",
+                                    cartesian=wpm.cartesian_from_pose(pose6),
+                                    joints_deg=wpm.joints_deg_from_rad(self.s.q_cmd),
+                                    extra=dict(frame="base_link", rpy_convention="urdf Rz*Ry*Rx",
+                                               source="spacemouse_teleop", locked=self.locked))
+            path, _ = wpm.save_waypoint(rec)
+        except ImportError:
+            d = os.path.join(DATA_DIR, "waypoints")
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, name + ".json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(dict(name=name, xyz_m=pose6[:3], rpy_rad=pose6[3:], joints_rad=self.s.q_cmd.tolist(),
+                               locked=self.locked, source="spacemouse_teleop"), f, indent=2)
+        print(f"[teleop] point saved: {path}")
+
+    def _tag_size_of(self, tag_id):
+        f = getattr(self.detector, "size_for", None)
+        return float(f(tag_id)) if f else self.tag_size
+
+    def detect_tags(self):
+        if self.camera is None or self.detector is None:
+            return {}
+        if hasattr(self.camera, "detect"):          # CameraWorker / FakeCamera
+            tags = self.camera.detect()
+        else:                                       # bare D405Camera
+            color, depth = self.camera.frames()
+            tags = self.detector.detect(color, depth)
+        self._last_tags = tags
+        self._update_overlay(tags)
+        return tags
+
+    def _update_overlay(self, tags):
+        """Text for the live camera window: correction toward the last station."""
+        if not hasattr(self.camera, "overlay"):
+            return
+        lines = [f"{'LOCK' if self.locked else 'FREE'}  p={np.round(self.p*1e3).astype(int).tolist()} mm"]
+        st = self.last_station
+        if st is not None and st.all_anchors:
+            import visual_align as va  # noqa: WPS433
+            sc = va.station_correction(st, tags, self.T_tool_cam)
+            ids = "/".join(str(a.tag_id) for a in st.all_anchors)
+            if sc:
+                a, dp, rv = sc
+                lines.append(f"{st.name} (tag {a.tag_id} of {ids}): {np.linalg.norm(dp)*1e3:.1f} mm  "
+                             f"{math.degrees(np.linalg.norm(rv)):.2f} deg off  [b / 1-9 = go back + align]")
+            else:
+                lines.append(f"{st.name} (tags {ids}): none in view")
+        else:
+            lines.append("no station yet  [t = save station]")
+        self.camera.overlay = lines
+
+    def show_tags(self):
+        import visual_align as va  # noqa: WPS433
+        tags = self.detect_tags()
+        if not tags:
+            print("[teleop] camera: no tag" if self.camera is not None else "[teleop] no camera (--camera)")
+        for tid, d in tags.items():
+            t = d.T_cam_tag[:3, 3] * 1e3
+            px = getattr(d, 'tag_px', 0)
+            print(f"[teleop] tag {tid}: {t[0]:+.1f} {t[1]:+.1f} {t[2]:+.1f} mm, {px:.0f} px, "
+                  f"reproj {d.reproj_err_px:.2f} px" + ("  (SMALL — pose noisy)" if px and px < va.MIN_TAG_PX else ""))
+        st = self.last_station
+        if st is not None:
+            import visual_align as va  # noqa: WPS433
+            sc = va.station_correction(st, tags, self.T_tool_cam)
+            if sc:
+                a, dp, rv = sc
+                print(f"[teleop] → to re-align with {st.name} (tag {a.tag_id}): move TCP {np.round(dp*1e3, 1)} mm, "
+                      f"rotate {np.round(np.degrees(rv), 2)} deg (tool frame)")
+
+    def save_station(self):
+        import stations as stn  # noqa: WPS433
+        existing = stn.list_stations()
+        self.n_stations = max(self.n_stations, len(existing))
+        self.n_stations += 1
+        name = f"st_{self.n_stations:02d}"
+        detection, detections = None, []
+        tags = self.detect_tags()
+        if tags:
+            tid = min(tags, key=lambda k: np.linalg.norm(tags[k].T_cam_tag[:3, 3]))
+            d = tags[tid]
+            detection = (tid, self._tag_size_of(tid), d.T_cam_tag, d.reproj_err_px)
+            detections = [(k, self._tag_size_of(k), v.T_cam_tag, v.reproj_err_px) for k, v in sorted(tags.items())]
+        st = stn.make_station(name, self.s.q_cmd, self.p, self.R, self.locked, detection,
+                              note=f"taught via {self.source}", detections=detections)
+        path = st.save()
+        self.last_station = st
+        n = int(name.split("_")[-1])
+        print(f"[teleop] station {name} saved ({'tags ' + ', '.join(str(d[0]) for d in detections) + ' (primary ' + str(detection[0]) + ')' if detection else 'NO tag'}): {path}"
+              + (f"   [key {n} = go back to it]" if 1 <= n <= 9 else ""))
+
+    def go_back_to_station(self, name=None):
+        """b / 1-9: return to a station the safe way — joint move to a PRE-POSE
+        (pre_back behind, pre_up above the taught pose, in the tool frame), then
+        camera-align down onto whichever taught tag is in view. Prints the errors."""
+        import stations as stn  # noqa: WPS433
+        import visual_align as va  # noqa: WPS433
+        if name is not None:
+            try:
+                st = stn.Station.load(name)
+            except FileNotFoundError:
+                print(f"[teleop] no station {name} (saved: {', '.join(stn.list_stations()) or 'none'})")
+                return
+        else:
+            st = self.last_station
+            if st is None:
+                names = stn.list_stations()
+                if not names:
+                    print("[teleop] no station yet — press t over a tag first")
+                    return
+                st = stn.Station.load(names[-1])
+        self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
+        if self.last_station is not None and self.last_station.name != st.name:
+            r = self.replay_transit(st)
+            if r is not None:
+                return
+        self.last_station = st
+        tags_s = ", ".join(str(a.tag_id) for a in st.all_anchors) or "no tag"
+        self._wizard_begin(f"GO BACK to {st.name} (tags {tags_s}; "
+                           + ("to the taught hover, then align)" if self.pre_back == 0 and self.pre_up == 0 else
+                              f"pre-pose {self.pre_back*1e2:.0f} cm back, {self.pre_up*1e2:.0f} cm up)"))
+        fwd_tool = self.cfg.M @ np.array([1.0, 0.0, 0.0])
+        if st.anchor is None or self.camera is None:
+            self.s.goto_joints(st.q_np, qdot=0.5)
+            self.s.R, self.s.p = st.R_np.copy(), st.p_np.copy()
+            self.s.hold(0.4)
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] at {st.name} by joint replay ({'no tag snapshot' if st.anchor is None else 'no camera'}) — no align")
+            if self.imu_mode == "checkpoint":
+                self.level_checkpoint(f"at {st.name}")
+            return
+        out = va.return_and_align(self.s, self.detect_tags, st, self.T_tool_cam, self.pre_back, self.pre_up,
+                                  fwd_tool, self.a_up_tool, log=print, transit_m=self.transit_m,
+                                  guard=self.depth_guard, cam_fwd_tool=np.asarray(self.T_tool_cam, float)[:3, 2])
+        self.s.hold(0.4)
+        res = out["result"]
+        if out.get("path") == "blocked":
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] {st.name}: transit stopped ({res.reason}). "
+                  + ("Move the obstacle (or the arm) and press the key again." if out["path"] == "blocked"
+                     else "Press the key again to retry; --transit-mm 0 falls back to a joint move."))
+            return
+        tags = self.detect_tags()
+        sc = va.station_correction(st, tags, self.T_tool_cam)
+        self._wizard_end()
+        self._sync_target()
+        moved = np.linalg.norm(self.s.p - st.p_np) * 1e3
+        if out["anchor"] is None:
+            print(f"[teleop] {st.name}: at the pre-pose but none of its tags ({tags_s}) in view "
+                  f"(seen {sorted(tags) or 'none'}) — staying here, no align")
+            return
+        tail = (f"{np.linalg.norm(sc[1])*1e3:.2f} mm / {math.degrees(np.linalg.norm(sc[2])):.2f}°" if sc else "tag lost")
+        print(f"[teleop] {st.name}: from the pre-pose {out['pre_cam_mm']:.1f} mm / {out['pre_cam_deg']:.1f}° away "
+              f"(tag {out['anchor'].tag_id}) → align {res.iters} it → {tail}  "
+              f"(TCP now {moved:.1f} mm from the taught pose) {'OK' if res.ok else 'FAIL: ' + res.reason}")
+        if self.imu_mode == "checkpoint":
+            self.level_checkpoint(f"at the hover of {st.name}")
+
+    def teach_hover(self, kind="pick"):
+        """h = PICK, j = PLACE: the TCP is at the grasp / place pose now (tag probably
+        not visible). Lift `hover_m` along world up, read the tag there, save that
+        hover pose as station <kind>_<tag id> and the grasp pose as its approach.
+        The drive since the previous teach is saved as the transit path; a new
+        recording starts. Replay: <tag digit> → d → g → u."""
+        import stations as stn  # noqa: WPS433
+        import visual_align as va  # noqa: WPS433
+        if self.camera is None:
+            print(f"[teleop] {kind} teach needs the camera (--camera)")
+            return
+        self._freeze_level("hover-teach lift")
+        p_grasp, R_grasp = self.p.copy(), self.R.copy()
+        # tags as seen from the grasp pose itself (camera still sees them inserted) → camera-guided descent
+        grasp_tags = self.detect_tags()
+        grasp_dets = []
+        if grasp_tags:
+            g_id = min(grasp_tags, key=lambda k: np.linalg.norm(grasp_tags[k].T_cam_tag[:3, 3]))
+            T_g = va.average_detection(self.detect_tags, g_id, n=12)
+            if T_g is None:
+                T_g = grasp_tags[g_id].T_cam_tag
+            grasp_dets = [(k, self._tag_size_of(k), (T_g if k == g_id else v.T_cam_tag), v.reproj_err_px)
+                          for k, v in sorted(grasp_tags.items(), key=lambda kv: (kv[0] != g_id, kv[0]))]
+        self._wizard_begin(f"HOVER-TEACH: lifting {self.hover_m*1e3:.0f} mm"
+                           + (f" and backing {self.hover_back_m*1e3:.0f} mm" if self.hover_back_m else "") + " to read the tag")
+        up = self._insertion_axis_up()                              # the rack's own axis if you just drove in, else world up
+        fwd = self.R @ (self.cfg.M @ np.array([1.0, 0.0, 0.0]))
+        fwd = fwd - up * float(fwd @ up)                            # horizontal part of the tool forward axis
+        fwd = fwd / np.linalg.norm(fwd) if np.linalg.norm(fwd) > 0.2 else np.zeros(3)
+        p_hover = p_grasp + up * self.hover_m - fwd * self.hover_back_m
+        if not self.s.move_line(p_hover, R_grasp, v=0.03, w=0.2):
+            self._wizard_end()
+            self._sync_target()
+            self._release_level("teach aborted")
+            print(f"[teleop] lift rejected ({self.s.last_reject}) — nothing saved")
+            return
+        self.s.hold(0.6)
+        tags = self.detect_tags()
+        if not tags:
+            self._wizard_end()
+            self._sync_target()
+            self._release_level("teach aborted")
+            print(f"[teleop] no tag visible {self.hover_m*1e3:.0f} mm above the grasp pose — staying here. "
+                  "Try --hover-mm 60, or drive so a tag is in view and press t then a.")
+            return
+        tid = min(tags, key=lambda k: np.linalg.norm(tags[k].T_cam_tag[:3, 3]))
+        T_avg = va.average_detection(self.detect_tags, tid, n=12)
+        if T_avg is None:
+            T_avg = tags[tid].T_cam_tag
+        px = getattr(tags[tid], "tag_px", 0.0)
+        if px and px < va.MIN_TAG_PX:
+            print(f"[teleop] WARNING: tag {tid} is only {px:.0f} px in the image (dist {np.linalg.norm(T_avg[:3, 3])*1e3:.0f} mm) — "
+                  f"orientation from a tag this small is noisy; use a bigger tag (≥ {va.MIN_TAG_PX} px ≈ "
+                  f"{va.MIN_TAG_PX * np.linalg.norm(T_avg[:3, 3]) / self.detector.intr.fx * 1e3 if hasattr(self.detector, 'intr') else 0:.0f} mm edge at this distance) or hover closer")
+        name = f"{kind}_{tid}"
+        other = f"{'place' if kind == 'pick' else 'pick'}_{tid}"
+        if other in stn.list_stations():
+            print(f"[teleop] WARNING: tag {tid} is already used by {other} — pick and place should have different tags")
+        if name in stn.list_stations():
+            print(f"[teleop] {name} exists — overwriting")
+        detections = [(k, self._tag_size_of(k), (T_avg if k == tid else v.T_cam_tag), v.reproj_err_px)
+                      for k, v in sorted(tags.items())]
+        # the size identification (stereo depth) may only have settled at the hover: rescale grasp snapshots
+        grasp_dets = [(k, self._tag_size_of(k), T if abs(self._tag_size_of(k) - sz) < 1e-6 else
+                       make_T(np.asarray(T, float)[:3, :3], np.asarray(T, float)[:3, 3] * (self._tag_size_of(k) / sz)), e)
+                      for (k, sz, T, e) in grasp_dets]
+        st = stn.make_station(name, self.s.q_cmd, self.p, self.R, self.locked,
+                              (tid, self._tag_size_of(tid), T_avg, tags[tid].reproj_err_px),
+                              note=f"{kind} hover-teach {self.hover_m*1e3:.0f} mm above the grasp pose ({self.source})",
+                              detections=detections, detections_grasp=grasp_dets)
+        stn.set_approach(st, p_grasp, R_grasp)
+        path = st.save()
+        self._finish_path_recording(st, p_grasp)
+        self.last_station = st
+        self._wizard_end()
+        self._sync_target()
+        self._release_level("station saved")
+        self.path_rec = dict(**{"from": name}, t=[], q=[])       # record the drive to the NEXT station
+        dp = st.T_pre_grasp_np[:3, 3] * 1e3
+        key = str(tid) if tid <= 9 else f"b (tag {tid} > 9: use 0 to list, b = newest)"
+        print(f"[teleop] {name} saved at the hover pose (tags {', '.join(str(d[0]) for d in detections)}, primary {tid} at "
+              f"{np.linalg.norm(T_avg[:3, 3])*1e3:.0f} mm) with approach {np.round(dp, 1)} mm (tool frame) → {path}")
+        if grasp_dets:
+            print(f"[teleop]   grasp-pose snapshot: tags {', '.join(str(d[0]) for d in grasp_dets)} "
+                  f"({np.linalg.norm(np.asarray(grasp_dets[0][2])[:3, 3])*1e3:.0f} mm) → d will descend with the camera watching")
+        else:
+            print("[teleop]   no tag visible at the grasp pose → d will descend blind (taught relative move)")
+        print(f"[teleop]   replay: {key} (go + align)  d (descend)  g (grip)  u (lift)   | recording your drive from {name} "
+              + ("— drive to a mid point and press w (or straight to the place pose and press j)" if kind == "pick"
+                 else "— drive back near the mid point and press w to join pick → place (or h for the next pick)"))
+        if kind == "place" and self._last_pick is not None:
+            if stn.load_path(self._last_pick, "mid") is not None and stn.load_path(self._last_pick, name) is None:
+                self._compose_via_mid(name)              # mid known from the pick half: join now (w later overwrites)
+            else:
+                self._write_recipe(self._last_pick, name)
+        if kind == "pick":
+            self._last_pick = name
+
+    def _write_recipe(self, pick, place):
+        """src/data/recipes/<pick>_<place>.json: return → approach → grip → retreat → return → approach → open → retreat."""
+        d = os.path.join(DATA_DIR, "recipes")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{pick}_{place}.json")
+        steps = [{"return": pick}, {"approach": pick, "speed": 0.03}, {"gripper": "close", "wait": 1.0},
+                 {"retreat": pick, "speed": 0.05}, {"return": place}, {"approach": place, "speed": 0.03},
+                 {"gripper": "open", "wait": 1.0}, {"retreat": place, "speed": 0.05}]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(dict(comment=f"auto: {pick} → {place} (teleop h/j); 'return' replays the recorded drive when one exists",
+                           steps=steps), f, indent=2)
+        print(f"[teleop] recipe written → {path}")
+        print(f"[teleop]   python src/demo/run_demo.py --recipe {path} --camera --xl430 --start-at {pick} --step")
+
+    def save_mid(self):
+        """w: save the drive recorded since the last h / j as <from> → mid and stop recording.
+        After a PICK: drive to a comfortable mid point, w. After a PLACE (taught at the rack):
+        drive back near that mid point, w — the two halves are joined into pick → place."""
+        import stations as stn  # noqa: WPS433
+        rec = self.path_rec
+        if rec is None or len(rec["t"]) < 2:
+            print("[teleop] w: nothing recorded — press h (pick) or j (place) first, then drive, then w")
+            return
+        name_from = rec["from"]
+        t, q = np.asarray(rec["t"]), np.asarray(rec["q"])
+        path = stn.save_path(name_from, "mid", t - t[0], q, note=f"drive from {name_from} to the mid waypoint ({len(q)} samples)")
+        self.path_rec = None
+        print(f"[teleop] mid waypoint: drive {name_from} → mid saved ({t[-1]-t[0]:.1f} s) → {path}")
+        if name_from.startswith("pick_"):
+            self._last_pick = name_from
+            print("[teleop]   now drive INTO the place pose (rack) and press j; after j, drive back near this mid point and press w")
+        elif name_from.startswith("place_"):
+            self._compose_via_mid(name_from)
+
+    def _compose_via_mid(self, place_name):
+        """pick → mid (as driven) + reverse(place → mid) → pick → place, joined at the mid point."""
+        import stations as stn  # noqa: WPS433
+        pick = self._last_pick
+        if pick is None:
+            picks = [n for n in stn.list_stations() if n.startswith("pick_") and stn.load_path(n, "mid") is not None]
+            pick = picks[-1] if picks else None
+        A = stn.load_path(pick, "mid") if pick else None
+        B = stn.load_path(place_name, "mid")
+        if A is None:
+            print(f"[teleop] cannot join: no path {pick or 'pick_?'} → mid (press w at the mid point after the pick)")
+            return
+        qA, tA = A["q"], A["t"]
+        if B is not None:
+            qB = B["q"][::-1]                                # place → mid, reversed = mid → place hover
+            tB = (B["t"][-1] - B["t"])[::-1]
+            how = "reverse(place→mid)"
+        else:
+            # no drive back recorded yet: mid → place hover as a plain joint interpolation (smoothed at
+            # replay). Press w after driving back near the mid point to replace it with the taught route.
+            q_hover = stn.Station.load(place_name).q_np
+            gap_b = float(np.abs(qA[-1] - q_hover).max())
+            qB = np.vstack([qA[-1], q_hover])
+            tB = np.array([0.0, max(gap_b / 0.3, 1.0)])
+            how = f"joint bridge mid→place ({math.degrees(gap_b):.0f}° — drive back near the mid and press w for a taught route)"
+            print(f"[teleop] note: {place_name} → mid was not recorded; {how}")
+        gap = float(np.abs(qA[-1] - qB[0]).max())
+        t_bridge = max(gap / 0.3, 0.5)                       # short joint-space bridge between the two mid poses
+        q_hover = stn.Station.load(place_name).q_np                 # end exactly at the place hover joints
+        q = np.vstack([qA, qB, q_hover])
+        t = np.concatenate([tA, tA[-1] + t_bridge + tB, [tA[-1] + t_bridge + tB[-1] + 0.5]])
+        pA, pB = self.s.fk(qA[-1])[1], self.s.fk(qB[0])[1]
+        path = stn.save_path(pick, place_name, t, q,
+                             note=f"pick→mid + {how}; mid poses {np.linalg.norm(pA-pB)*1e3:.0f} mm / "
+                                  f"{math.degrees(gap):.0f} deg apart, bridged over {t_bridge:.1f} s")
+        print(f"[teleop] transit {pick} → {place_name} composed via the mid point: {t[-1]:.1f} s, mid poses "
+              f"{np.linalg.norm(pA-pB)*1e3:.0f} mm / {math.degrees(gap):.0f}° apart (bridged) → {path}")
+        self._write_recipe(pick, place_name)
+
+    def _finish_path_recording(self, st_to, p_grasp):
+        """Save the drive recorded since the previous h as path_<from>_to_<st_to>.
+        The tail is cut where the TCP was last >= hover_m above the grasp pose
+        (that final descent is replaced by the tag-aligned descend at replay) and
+        the hover joints of st_to are appended, so the replay ends at the hover pose."""
+        import stations as stn  # noqa: WPS433
+        rec, self.path_rec = self.path_rec, None
+        if rec is None or len(rec["t"]) < 2 or rec["from"] == st_to.name:
+            return
+        t, q = np.asarray(rec["t"]), np.asarray(rec["q"])
+        heights = np.array([float((self.s.fk(qi)[1] - p_grasp) @ self.s.up) for qi in q])
+        above = np.where(heights >= self.hover_m * 0.9)[0]
+        k = int(above[-1]) + 1 if len(above) else len(q)
+        t_cut, q_cut = t[:k], q[:k]
+        # append the hover joints as the final point (short joint move from the cut point)
+        t_end = t_cut[-1] + max(0.5, float(np.abs(st_to.q_np - q_cut[-1]).max()) / 0.5)
+        t_out = np.concatenate([t_cut, [t_end]]) - t_cut[0]
+        q_out = np.vstack([q_cut, st_to.q_np])
+        path = stn.save_path(rec["from"], st_to.name, t_out, q_out,
+                             note=f"spacemouse drive, {len(q)} samples, cut at {k}/{len(q)} (last >= {self.hover_m*1e3:.0f} mm above the grasp)")
+        print(f"[teleop] transit path {rec['from']} → {st_to.name} saved: {t_out[-1]:.1f} s of drive "
+              f"({len(q_out)} pts, {len(q)-k} trailing samples replaced by the aligned descend) → {path}")
+
+    def replay_transit(self, st_to):
+        """Follow the recorded drive from the last station to st_to (sped up), then align."""
+        import stations as stn  # noqa: WPS433
+        import visual_align as va  # noqa: WPS433
+        name_from = self.last_station.name if self.last_station is not None else None
+        rec, reverse = stn.load_path_any(name_from, st_to.name) if name_from else (None, False)
+        if rec is None:
+            return None
+        if reverse:
+            print(f"[teleop] no recorded drive {name_from} → {st_to.name}: playing {st_to.name} → {name_from} backwards")
+        rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas)
+        if skipped > 0:
+            print(f"[teleop] starting the route at the point nearest the arm ({skipped:.1f} s of it lies behind us)")
+        if len(rec["q"]) < 2:
+            return None
+        if self.replay_smooth:
+            import path_smooth as psm  # noqa: WPS433
+            t_r, q_r, info = psm.smooth_path(rec["t"], rec["q"], self.s.fk, tol_m=self.replay_tol_m,
+                                             qdot_max=self.replay_qdot, qddot_max=self.replay_qddot, dt=self.s.dt)
+            self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: smoothed drive, {info['waypoints']} waypoints, "
+                               f"{info['duration_s']:.1f} s (recorded {info['raw_duration_s']:.1f} s), "
+                               f"max {info['max_dev_mm']:.0f} mm off your path")
+            ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print)
+        else:
+            self._wizard_begin(f"REPLAY recorded drive {name_from} → {st_to.name} x{self.replay_speed:.0f}")
+            ok, eff = self.s.follow_joint_path(rec["q"], rec["t"], speedup=self.replay_speed, log=print)
+        self.s.hold(0.4)
+        if not ok:
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] replay stopped: {self.s.last_reject}")
+            return False
+        self.last_station = st_to
+        res = va.align(self.s, self.detect_tags, st_to, self.T_tool_cam, log=print) if self.camera is not None else None   # same align + tolerances as b / digit return; iterations shown
+        self.s.hold(0.3)
+        tags = self.detect_tags() if self.camera is not None else {}
+        sc = va.station_correction(st_to, tags, self.T_tool_cam) if tags else None
+        self._wizard_end()
+        self._sync_target()
+        tail = (f"{np.linalg.norm(sc[1])*1e3:.2f} mm / {math.degrees(np.linalg.norm(sc[2])):.2f}°" if sc else "tag not seen")
+        print(f"[teleop] {st_to.name}: drive replayed{' (smoothed)' if self.replay_smooth else f' x{eff:.1f}'} → align "
+              f"{res.iters if res else 0} it → {tail}  {'OK' if (res and res.ok) else ('FAIL: ' + res.reason if res else 'no camera')}")
+        if self.imu_mode == "checkpoint":
+            self.level_checkpoint(f"at the hover of {st_to.name}")
+        return True
+
+    def descend(self):
+        """d: go from the aligned hover pose down to the stored grasp pose of the last station."""
+        import visual_align as va  # noqa: WPS433
+        st = self.last_station
+        if st is None or st.T_pre_grasp is None:
+            print("[teleop] no approach stored for the last station (teach with h, or t then a)")
+            return
+        self._wizard_begin(f"DESCEND to the grasp pose of {st.name}" + (" (camera-guided)" if st.anchors_grasp and self.camera is not None else ""))
+        if self.imu_mode == "checkpoint":
+            self.level_checkpoint(f"before descending into {st.name}", force=True)
+            self._fold_trim()
+        self._freeze_level("entering the jig")
+        if st.anchors_grasp and self.camera is not None:
+            r = va.servo_descend(self.s, self.detect_tags, st, self.T_tool_cam, v=0.01, w=0.1, log=lambda *m: None)
+            self.s.hold(0.4)
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] {st.name} grasp pose: {r['steps']} guided steps (translation only), blind {r['blind_mm']:.0f} mm, "
+                  f"final {r['final_mm']:.2f} mm / {r['final_deg']:.2f}° vs the taught view, attitude turned "
+                  f"{r.get('turned_deg', 0):.2f}°  {'OK' if r['ok'] else 'FAIL: ' + r['reason']}")
+            return
+        ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=0.015, w=0.1)
+        self.s.hold(0.4)
+        self._wizard_end()
+        self._sync_target()
+        print(f"[teleop] at the grasp pose of {st.name} (blind descent)" if ok else f"[teleop] descend rejected: {self.s.last_reject}")
+
+    def lift(self):
+        """u: back up from the grasp pose to the hover pose (inverse of the approach)."""
+        import visual_align as va  # noqa: WPS433
+        from nero_stream import inv_T  # noqa: WPS433
+        st = self.last_station
+        if st is None or st.T_pre_grasp is None:
+            print("[teleop] no approach stored for the last station")
+            return
+        self._wizard_begin(f"LIFT back to the hover pose of {st.name}")
+        self._freeze_level("leaving the jig")
+        ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.025, w=0.15)
+        self.s.hold(0.3)
+        self._wizard_end()
+        self._sync_target()
+        self._release_level("back at the hover pose")
+        print(f"[teleop] back at the hover pose of {st.name}" if ok else f"[teleop] lift rejected: {self.s.last_reject}")
+
+    def set_approach(self):
+        import stations as stn  # noqa: WPS433
+        if self.last_station is None:
+            print("[teleop] save a station first (t), then drive to the grasp pose and press a")
+            return
+        stn.set_approach(self.last_station, self.p, self.R)
+        path = self.last_station.save()
+        dp = self.last_station.T_pre_grasp_np[:3, 3] * 1e3
+        print(f"[teleop] approach for {self.last_station.name}: {np.round(dp, 1)} mm (tool frame) → {path}")
+
+    def toggle_record(self, kind):
+        attr = "episode" if kind == "episode" else "path"
+        rec = getattr(self, attr)
+        if rec is None:
+            meta = dict(kind=kind, source=self.source, rate_hz=self.s.cfg.rate_hz,
+                        tcp_xyz=list(self.s.cfg.tcp_xyz), tcp_rpy=list(self.s.cfg.tcp_rpy),
+                        up=self.s.up.tolist(), frame=self.cfg.frame, imu=self.imu is not None,
+                        action="absolute TCP pose p,R (+R_sent incl. IMU correction) and q_cmd")
+            setattr(self, attr, Recorder(EPISODES_DIR if kind == "episode" else PATHS_DIR,
+                                         "ep" if kind == "episode" else "path", meta))
+            print(f"[teleop] {kind} recording started")
+        else:
+            print(f"[teleop] {kind} saved: {rec.save()}")
+            setattr(self, attr, None)
+
+    # ---- calibration wizards (results → nero_setup.json) ------------------------
+    def _fold_trim(self):
+        """Checkpoint mode: move the IMU trim from the controller into the target (no jump) and clear it.
+        Wizards (align / descend / lift / replay) then work on a consistent target; joint-space moves
+        never see a stale trim, and attitude hold (level_frozen) keeps the fold through d / g / u."""
+        if self.level_ctrl is None or self.imu_mode != "checkpoint":
+            return
+        rv = log_rot(self.level_ctrl.R_corr)
+        if float(np.linalg.norm(rv)) > 1e-9:
+            self.s.R = orthonormalize(self.level_ctrl.R_corr @ self.s.R)
+        self.level_ctrl.reset()
+
+    def _wizard_begin(self, what):
+        print(f"[teleop] {what}: the arm moves by itself — keep clear, puck is ignored")
+        self.v[:] = 0.0
+        self._fold_trim()
+
+    def _wizard_end(self):
+        self.v[:] = 0.0
+        self.s.hold(0.2)
+
+    def mouse_map(self, attempts=1):
+        """Arm moves +1.5 cm along each TCP axis and back; you push the puck the
+        way it went. Up to `attempts` tries (a wrong push gives det = -1 or a
+        reused puck axis). Returns True when a map was saved."""
+        for k in range(1, attempts + 1):
+            self._wizard_begin("MOUSE MAP wizard" + (f" (try {k}/{attempts})" if attempts > 1 else ""))
+            print("[teleop]   3 axes: watch which way the TOOL moves, then push the puck that way "
+                  "and hold ~0.5 s. Translation only — twists follow the same map.")
+            M, ok, msg = cw.mouse_map_wizard(self.s, self.mouse)
+            self._wizard_end()
+            if ok:
+                break
+            print(f"[teleop] mouse map NOT saved: {msg}")
+            if k < attempts:
+                print("[teleop] retrying in 2 s … (Ctrl-C / q to give up)")
+                self.s.hold(2.0)
+        else:
+            return False
+        self.cfg.M = M
+        self.a_up_tool = M @ np.array([0.0, 0.0, 1.0])
+        if self.level is not None:
+            self.level.a_up_tool = self.a_up_tool.copy()
+        if self.setup:
+            self.setup.set("M_tool_from_mouse", M, "mouse_map_wizard")
+            print(f"[teleop] mouse map saved → {self.setup.path}")
+        print(f"[teleop] M_tool_from_mouse =\n{M.astype(int)}")
+        return True
+
+    def camera_fit(self):
+        if self.camera is None:
+            print("[teleop] no camera (--camera)")
+            return
+        self._wizard_begin("CAMERA extrinsic wizard")
+        T, ok, info = cw.camera_fit_wizard(self.s, self.detect_tags)
+        self._wizard_end()
+        if T is None:
+            print(f"[teleop] camera fit failed: {info.get('msg')}")
+            return
+        print(f"[teleop] T_tool_cam:\n{np.round(T, 3)}")
+        if not ok:
+            print("[teleop] residuals are large — check that the tag stayed in view and the arm settled; NOT saved")
+            return
+        self.T_tool_cam = T
+        if self.setup:
+            if setup_was := self.setup.was_set("T_tool_cam"):
+                self.setup.set("T_tool_cam_prev", self.setup.d["T_tool_cam"], "previous camera extrinsic (for tools/migrate_stations.py)")
+            self.setup.set("T_tool_cam", T, f"camera_fit_wizard tag {info['tag_id']}")
+            if setup_was:
+                print("[teleop] camera mounting changed? stations taught with the OLD extrinsic need "
+                      "`python tools/migrate_stations.py` (or re-teach them with t)")
+            print(f"[teleop] camera extrinsic saved → {self.setup.path}")
+
+    def imu_fit_mount(self):
+        if self.imu is None or self.level is None:
+            print("[teleop] no IMU (--imu)")
+            return
+        self._wizard_begin("IMU MOUNT wizard")
+        print("[teleop]   the arm tilts ±8° about two tool axes (4 poses, ~15 s); the same data also "
+              "tells which base axis is 'up'")
+        rms, info = cw.imu_mount_fit(self.s, self.imu, self.level, angle_deg=8.0, estimate_world_up=True)
+        self._wizard_end()
+        if info is not None and info.get("up_changed"):
+            new_up = np.asarray(info["up"], float)
+            if self.auto_up:
+                print(f"[teleop] world up is base {info['best']} (setup had {info['current']}) → "
+                      f"using up = {new_up.astype(int).tolist()}")
+                self.s.up = new_up
+                if self.setup:
+                    self.setup.set("up", new_up, f"imu_mount_fit auto-up (rms {info['rms']:.2f} deg)")
+                # refit the mount with the corrected up, then resync (may switch to FREE if far off level)
+                rms = self.level.fit_mount([(R, u, new_up) for R, u in cw._last_pairs]) if cw._last_pairs else rms
+                self._sync_target()
+            else:
+                print(f"[teleop] WARNING: the IMU says world up is base {info['best']}, but up was set "
+                      f"explicitly to {info['current']} — keeping yours (drop --up / edit the setup to accept)")
+        elif info is not None and not info["clear"]:
+            print("[teleop] world-up check ambiguous — keeping the current up; redo k with the tool roughly level")
+        if self.level.u_ref_imu is not None:
+            self._adopt_imu_level_axis()
+            self._sync_target()
+        if self.level_ctrl:
+            self.level_ctrl.reset()
+        self._save_imu()
+        if self.level.u_ref_imu is None:
+            print("[teleop] now rest the tool / gripped plate on a flat surface and press i")
+        else:
+            print("[teleop] mount fitted — press l to LOCK and watch 'imu tilt' in the HUD")
+
+    def imu_set_level(self):
+        if self.imu is None or self.level is None:
+            print("[teleop] no IMU (--imu)")
+            return
+        print("[teleop] IMU LEVEL: taking the current attitude as level (tool must rest flat!)")
+        self._measure_world_up()
+        # LOCK level axis := the tool axis that points along world up RIGHT NOW (tool resting flat),
+        # from the arm's FK. Independent of the IMU mount; absorbs a base tilt. The IMU only trims it.
+        R_meas, _ = self.s.fk(self.s.q_meas)
+        a_fk = R_meas.T @ np.asarray(self.s.up, float)
+        a_fk /= np.linalg.norm(a_fk)
+        d_nom = math.degrees(math.acos(max(-1.0, min(1.0, float(a_fk @ self.a_up_nominal)))))
+        cw.imu_level_reference(self.s, self.imu, self.level)
+        self.a_up_tool = a_fk
+        self.level.a_up_tool = a_fk.copy()
+        print(f"[teleop] LOCK level axis := FK at the flat pose {np.round(a_fk, 3)} ({d_nom:.1f}° from the puck-up axis)")
+        self._report_imu_axis()
+        if self.level_ctrl is None and self.imu is not None and self.imu_loop:
+            self.level_ctrl = wt901c.LevelController(self.level, self.cfg.imu_gain, self.cfg.imu_max_deg,
+                                                     rate_max_dps=self.cfg.imu_rate_dps, v_gate=self.cfg.imu_v_gate,
+                                                     w_gate=self.cfg.imu_w_gate, deadband_deg=self.cfg.imu_deadband_deg)
+        if self.level_ctrl:
+            self.level_ctrl.reset()
+        self._save_imu()
+        self._sync_target()
+        if self.level.R_tool_imu is None or np.allclose(self.level.R_tool_imu, np.eye(3)):
+            print("[teleop] level reference saved — now press k (mount fit) so the IMU tilt maps onto tool axes")
+        else:
+            print("[teleop] level reference saved — press l to LOCK; HUD 'imu tilt' should go → 0")
+
+    def _insertion_axis_up(self, min_travel_m=0.008, max_dev_deg=15.0):
+        """Direction to lift out of the rack: the reverse of the last ~2 cm you drove in
+        (the rack walls constrain that motion, so it is the rack's true axis), accepted
+        when it lies within max_dev_deg of world up; otherwise world up. Fixes the
+        sideways creep of u / d when the base is mounted a degree or two off."""
+        up = np.asarray(self.s.up, float)
+        pts = np.asarray(self._recent_p[-600:], float)              # last 6 s
+        if len(pts) < 20:
+            return up
+        p_end = pts[-1]
+        d = np.linalg.norm(pts - p_end, axis=1)
+        far = np.where(d >= 0.02)[0]                                 # first point >= 2 cm (path-wise recent) before the end
+        if len(far) == 0:
+            far = np.where(d >= min_travel_m)[0]
+            if len(far) == 0:
+                print(f"[teleop] insertion axis: too little recent travel ({d.max()*1e3:.0f} mm) — lifting along world up")
+                return up
+        i0 = int(far[-1])
+        seg = pts[i0:]
+        v = seg[-1] - seg[0]
+        n = np.linalg.norm(v)
+        if n < min_travel_m:
+            return up
+        axis_in = v / n
+        lift = -axis_in
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, float(lift @ up)))))
+        if ang > max_dev_deg:
+            print(f"[teleop] insertion axis is {ang:.0f}° from world up (sideways drive?) — lifting along world up")
+            return up
+        print(f"[teleop] insertion axis from your last {n*1e3:.0f} mm of drive: {ang:.1f}° from world up → "
+              f"lifting / descending along it (base tilt or rack lean absorbed)")
+        return lift
+
+    def _measure_world_up(self):
+        """The tool rests flat NOW, so FK ⋅ (puck-up tool axis) IS world up in the base
+        frame. Snap to the nearest base axis (mounts are axis-aligned; FK sag is 1-2°)."""
+        R_meas, _ = self.s.fk(self.s.q_meas)
+        up_meas = R_meas @ self.a_up_nominal
+        up_meas /= np.linalg.norm(up_meas)
+        axes = cw.BASE_AXES
+        name = min(axes, key=lambda k: -float(up_meas @ np.asarray(axes[k])))
+        cand = np.asarray(axes[name], float)
+        off = math.degrees(math.acos(max(-1.0, min(1.0, float(up_meas @ cand)))))
+        cur = np.asarray(self.s.up, float)
+        cur_off = math.degrees(math.acos(max(-1.0, min(1.0, float(up_meas @ cur)))))
+        print(f"[teleop] world up measured from the flat tool: {np.round(up_meas, 3)} → base {name} "
+              f"({off:.1f}° off it); current up {np.round(cur, 2)} is {cur_off:.1f}° off")
+        if not self.auto_up:
+            if cur_off > 8:
+                print("[teleop] WARNING: --up / saved up disagrees with the flat tool by "
+                      f"{cur_off:.0f}° — LOCK will not be level. Remove --up to let i set it.")
+            return
+        if off > 8:
+            print(f"[teleop] WARNING: the tool's puck-up axis is {off:.0f}° away from any base axis while "
+                  "resting flat — is the plate ⟂ to the tool axis? is the arm mounted at an angle? up unchanged. "
+                  f"If the mount is really tilted, start with --up {' '.join(f'{x:.3f}' for x in up_meas)}")
+            return
+        if np.linalg.norm(cand - cur) > 1e-6:
+            print(f"[teleop] up := base {name} (was {np.round(cur, 2)}) — saved")
+            self.s.up = cand
+            if self.setup:
+                self.setup.set("up", cand, f"imu level (i): flat tool measured {off:.1f} deg off {name}")
+            if self.level_ctrl:
+                self.level_ctrl.reset()
+            if cw._last_pairs:
+                rms = self.level.fit_mount([(R, u, cand) for R, u in cw._last_pairs])
+                print(f"[teleop] mount refitted with the new up: rms {rms:.2f}°")
+            elif not np.allclose(self.level.R_tool_imu, np.eye(3)):
+                print("[teleop] the mount fit (k) was done with the OLD up — press k again")
+
+    def _report_imu_axis(self):
+        """Diagnostic only: compare the IMU's idea of the level axis (R_tool_imu @ u_ref) with the
+        LOCK axis. A large difference means the IMU moved on the tool or the k fit is stale —
+        the IMU loop is capped at imu_max_deg, so it cannot pull LOCK far, but it will saturate."""
+        if self.level is None or self.level.u_ref_imu is None or np.allclose(self.level.R_tool_imu, np.eye(3)):
+            return
+        a_imu = self.level.R_tool_imu @ self.level.u_ref_imu
+        a_imu /= np.linalg.norm(a_imu)
+        d = math.degrees(math.acos(max(-1.0, min(1.0, float(a_imu @ self.a_up_tool)))))
+        if d > 5:
+            print(f"[teleop] WARNING: the IMU's level axis is {d:.1f}° from the LOCK axis — IMU moved on the tool or the "
+                  "mount fit is stale: re-run k (then i). Until then the IMU loop will saturate.")
+        else:
+            print(f"[teleop] IMU level axis agrees with the LOCK axis within {d:.1f}°")
+
+    def _adopt_imu_level_axis(self):
+        """Kept for the k wizard: no longer replaces the LOCK axis (that comes from FK at i); reports only."""
+        self._report_imu_axis()
+
+    def _save_imu(self):
+        if self.setup:
+            self.setup.set_imu(self.level, "teleop wizard")
+            print(f"[teleop] IMU calibration saved → {self.setup.path}")
+        elif self.imu_calib_path:
+            os.makedirs(os.path.dirname(self.imu_calib_path), exist_ok=True)
+            self.level.save(self.imu_calib_path)
+
+    # ---- main loop -------------------------------------------------------------
+    def run(self, seconds=None):
+        dt = self.s.dt
+        t0 = next_t = time.perf_counter()
+        n = 0
+        print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
+              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  s resync  q quit")
+        try:
+            while not self.quit:
+                now = time.perf_counter()
+                if now > next_t + dt:
+                    self.n_overrun += 1
+                    next_t = now
+                self.step(dt, now - t0)
+                n += 1
+                if seconds is not None and now - t0 >= seconds:
+                    break
+                next_t += dt
+                sleep = next_t - time.perf_counter()
+                if sleep > 0:
+                    time.sleep(sleep)
+        finally:
+            self.s.ramp_down()
+            for attr in ("episode", "path"):
+                rec = getattr(self, attr)
+                if rec is not None:
+                    print(f"[teleop] {attr} saved: {rec.save()}")
+            self.mouse.close()
+            if self.imu is not None:
+                self.imu.close()
+            if self.gripper is not None and hasattr(self.gripper, "close_driver"):
+                self.gripper.close_driver()
+            print(f"[teleop] stopped after {n} cycles, {self.s.n_ik_fail} IK rejections, "
+                  f"{self.n_overrun} overruns")
+
+
+# ----------------------------------------------------------------------------
+def calib_mouse(mouse, cfg):
+    print("push / twist the puck one axis at a time; Ctrl-C to stop")
+    names = ["fwd", "left", "up", "roll", "pitch", "yaw"]
+    try:
+        while True:
+            axes, buttons = mouse.read()
+            if axes is None:
+                time.sleep(0.01)
+                continue
+            i = int(np.argmax(np.abs(axes)))
+            if abs(axes[i]) < 0.3:
+                time.sleep(0.01)
+                continue
+            vec = np.zeros(3)
+            vec[i % 3] = np.sign(axes[i])
+            kind = "move along TCP" if i < 3 else "rotate about TCP"
+            print(f"\rmouse {names[i]:5s} {axes[i]:+.2f}  →  {kind} axis {np.round(cfg.M @ vec, 0)}"
+                  f"   buttons {buttons}      ", end="")
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        print()
+
+
+def connect_real(can, fw, speed_percent, stream, arm="nero"):
+    if arm != "nero":
+        return arm_models.connect_piper(can, fw, arm, speed_percent, stream)
+    if arm_models.nero_control_available():
+        # nero-control repo present: its connect / enable helpers (firmware detection, LEADER check)
+        import connect_check as cc  # noqa: WPS433
+        import move_to_pose as mp  # noqa: WPS433
+        robot, detected = cc.connect(can, fw)
+        modes = cc.read_modes(robot)
+        if modes.get("linkage_role") == "LEADER":
+            raise SystemExit("arm is in LEADER mode — switch to FOLLOWER first (nero_ctrl/mode_control.py)")
+        if not mp.enable_with_timeout(robot):
+            raise SystemExit("could not enable the motors")
+        robot.set_speed_percent(speed_percent)
+        try:
+            robot.set_motion_mode("js" if stream == "move_js" else "j")
+            robot.set_auto_set_motion_mode_enabled(False)
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"[teleop] connected on {can}, firmware {detected or fw}, {cc.format_mode_oneline(modes)}, "
+              f"stream={stream}")
+        return robot
+    # stand-alone: pyAgxArm Nero driver directly
+    return arm_models.connect_nero(can, fw, speed_percent, stream)
+
+
+def _parse():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--arm", default="nero", choices=["nero", "piper", "piper_h", "piper_l", "piper_x"])
+    ap.add_argument("--can", default="can0")
+    ap.add_argument("--fw", default="auto", help="nero: auto/v112/…; piper: default/v183/v188/v189")
+    ap.add_argument("--dry-run", action="store_true", help="no arm: simulated follower in this process")
+    ap.add_argument("--sim", action="store_true", help="drive the Isaac Sim arm via tools/isaac_nero_bridge.py (UDP)")
+    ap.add_argument("--sim-port", type=int, default=5800)
+    ap.add_argument("--synthetic-mouse", action="store_true")
+    ap.add_argument("--seconds", type=float, default=None)
+    ap.add_argument("--calib", action="store_true", help="print puck axis → TCP axis map")
+    ap.add_argument("--calib-mouse", action="store_true",
+                    help="run the MOUSE MAP wizard right after connecting (arm moves, you push the puck), "
+                         "even if a map is already saved")
+    ap.add_argument("--no-calib-mouse", action="store_true",
+                    help="never run the wizard at start-up (by default it runs once on an arm/sim when "
+                         "no mouse map has been saved to the setup file yet)")
+    ap.add_argument("--rate", type=float, default=100.0)
+    ap.add_argument("--v-lin", type=float, default=0.15)
+    ap.add_argument("--v-ang", type=float, default=0.6)
+    ap.add_argument("--a-lin", type=float, default=0.6)
+    ap.add_argument("--a-ang", type=float, default=2.5)
+    ap.add_argument("--liquid", action="store_true", help="gentle preset (0.08 m/s, 0.25 m/s², 0.4 rad/s)")
+    ap.add_argument("--free", action="store_true", help="start in FREE mode")
+    ap.add_argument("--lock-yaw", action="store_true", help="start with the yaw lock on (y toggles; all puck rotation ignored)")
+    ap.add_argument("--no-yaw-lock-on-hold", action="store_true",
+                    help="do not lock yaw automatically while the IMU hold is on after a tag alignment")
+    ap.add_argument("--frame", choices=["tool", "base"], default="tool")
+    ap.add_argument("--stream", choices=["move_j", "move_js"], default="move_j")
+    ap.add_argument("--speed", type=int, default=100)
+    ap.add_argument("--tcp-xyz", type=float, nargs=3, default=None)
+    ap.add_argument("--tcp-rpy", type=float, nargs=3, default=None)
+    ap.add_argument("--up", type=float, nargs=3, default=None, help="world up in base_link (default: setup file)")
+    ap.add_argument("--box", type=float, nargs=6, default=None,
+                    metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"))
+    ap.add_argument("--q0", type=float, nargs="+", default=None, help="dry-run start joints [rad]")
+    ap.add_argument("--imu", default=None, help="WT901C serial port, e.g. /dev/ttyUSB1, or 'auto' to scan")
+    ap.add_argument("--imu-baud", type=int, default=115200)
+    ap.add_argument("--setup", default=None, help="setup JSON (default src/data/<arm>_setup.json)")
+    ap.add_argument("--imu-calib", default=IMU_CALIB_DEFAULT, help="legacy IMU calibration JSON")
+    ap.add_argument("--imu-gain", type=float, default=None, help="leveling integrator gain [1/s] (default 1.0)")
+    ap.add_argument("--imu-rate", type=float, default=1.5, help="max rate of change of the IMU correction [deg/s] (no jumps)")
+    ap.add_argument("--imu-loop", action="store_true",
+                    help="enable the real-time IMU leveling correction (default OFF: the IMU only calibrates the FK level at i/k "
+                         "and is shown in the HUD; control is FK only)")
+    ap.add_argument("--imu-checkpoint", action="store_true",
+                    help="IMU leveling only at checkpoints: once at the hover after a station move / replay, once right before "
+                         "d (descend), and on key L — the correction is then held. No continuous loop while driving.")
+    ap.add_argument("--camera", action="store_true", help="D405 + AprilTag for station teaching")
+    ap.add_argument("--view", action="store_true", help="with --camera: live window with the detected tags")
+    ap.add_argument("--view-rotate", type=int, default=180, choices=[0, 90, 180, 270],
+                    help="rotate the live window (display only; 180 for a camera mounted upside down)")
+    ap.add_argument("--pre-back", type=float, default=0.0, help="b/1-9: go first to this far BEHIND the station [m] (tool fwd); 0 = straight to the taught hover")
+    ap.add_argument("--pre-up", type=float, default=0.0, help="b/1-9: ... and this far ABOVE it [m] (tool up axis); 0 = none")
+    ap.add_argument("--elbow-joint", type=int, default=3, help=", . keys nudge this joint through the null space (1-based)")
+    ap.add_argument("--elbow-rate", type=float, default=0.4, help="rad/s of the elbow nudge while the key repeats")
+    ap.add_argument("--ns-rate", type=float, default=None, help="null-space drift toward the preferred posture [rad/s] (default 0.05)")
+    ap.add_argument("--transit-mm", type=float, default=0.0,
+                    help="b/1-9: fly over the top this high above the higher of start/goal [mm]; 0 = plain joint move")
+    ap.add_argument("--no-depth-guard", action="store_true", help="do not use the D405 depth during transits")
+    ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
+    ap.add_argument("--replay-raw", action="store_true", help="replay the recorded drive as-is (sped up) instead of the smoothed version")
+    ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
+    ap.add_argument("--replay-qdot", type=float, default=0.25, help="smoothing: joint speed cap [rad/s]")
+    ap.add_argument("--replay-qddot", type=float, default=0.5, help="smoothing: joint acceleration cap [rad/s^2]")
+    ap.add_argument("--hover-back-mm", type=float, default=0.0,
+                    help="h/j: also back off this much horizontally (opposite the tool forward axis) before reading the tag — "
+                         "use when the tag falls out of the camera's view straight above the grasp")
+    ap.add_argument("--hover-mm", type=float, default=15.0,
+                    help="h: lift this much (world up) from the grasp pose to read the tag and save the station")
+    ap.add_argument("--tag-size", type=float, default=None, help="AprilTag edge [m] (default: setup file)")
+    ap.add_argument("--tag-black", default=None, metavar="ID:MM,...",
+                    help="per-tag size, edge of the BLACK square in mm, e.g. 12:24.2,13:30")
+    ap.add_argument("--tag-overall", default=None, metavar="ID:MM,...",
+                    help="per-tag size given as the OVERALL printed size incl. the white border, e.g. 12:30.2 "
+                         "(black edge = overall x 8/(8+2*quiet modules))")
+    ap.add_argument("--quiet-modules", type=int, default=1, help="white border width in modules for --tag-overall (default 1)")
+    ap.add_argument("--tag-candidates", default=None, metavar="MM,MM", help="possible BLACK-edge sizes; each tag's size is identified from the stereo depth (default: setup, 24,32)")
+    ap.add_argument("--tag-overall-candidates", default=None, metavar="MM,MM", help="possible OVERALL sizes incl. the white border, e.g. 30,40")
+    ap.add_argument("--save-tag-sizes", action="store_true", help="store the per-tag sizes in the setup file")
+    ap.add_argument("--gripper", action="store_true", help="AgileX gripper through pyAgxArm")
+    ap.add_argument("--gripper-force", type=float, default=3.0)
+    ap.add_argument("--xl430", nargs="?", const="auto", default=None, metavar="PORT",
+                    help="XL430 rack-and-pinion gripper (src/xl430_gripper.py) on the OpenRB-150; "
+                         "'auto' or a port like /dev/ttyACM1. Works in --dry-run too.")
+    ap.add_argument("--xl430-id", type=int, default=1, help="Dynamixel ID (XM430-W350 as found: 1)")
+    ap.add_argument("--xl430-baud", type=int, default=57600, help="bus baud rate (XM430-W350 as found: 57600)")
+    ap.add_argument("--xl430-force", type=float, default=None, help="grip output limit %% (default: GripperConfig.grip_pwm_pct)")
+    ap.add_argument("--xl430-object-mm", type=float, default=0.0, help="object width for g (0 = close fully)")
+    ap.add_argument("--xl430-no-home", action="store_true", help="do not home at start (jaws will not move until you home)")
+    ap.add_argument("--xl430-stop-load", type=float, default=None,
+                    help="load %% that counts as the hard stop / fully closed (default 20; raise if a light touch ends the move)")
+    ap.add_argument("--xl430-grasp-load", type=float, default=None,
+                    help="load %% that counts as 'object grasped' (default 18; capped at 0.6 x --xl430-force)")
+    ap.add_argument("--no-hud", action="store_true")
+    return ap.parse_args()
+
+
+class _Tee:
+    """Duplicate stdout into src/data/logs/teleop_<ts>.log (and teleop_latest.log)."""
+
+    def __init__(self, path):
+        import io  # noqa: WPS433
+        self._out = sys.stdout
+        self._f = io.open(path, "a", encoding="utf-8", buffering=1)
+
+    def write(self, s):
+        self._out.write(s)
+        try:
+            self._f.write(s)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def flush(self):
+        self._out.flush()
+        self._f.flush()
+
+    def isatty(self):
+        return self._out.isatty()
+
+    def fileno(self):
+        return self._out.fileno()
+
+
+def main():
+    a = _parse()
+    try:
+        logdir = os.path.join(DATA_DIR, "logs")
+        os.makedirs(logdir, exist_ok=True)
+        logpath = os.path.join(logdir, "teleop_" + _dt.datetime.now().strftime("%Y%m%d_%H%M%S") + ".log")
+        sys.stdout = _Tee(logpath)
+        latest = os.path.join(logdir, "teleop_latest.log")
+        if os.path.islink(latest) or os.path.exists(latest):
+            os.remove(latest)
+        os.symlink(os.path.basename(logpath), latest)
+        print(f"[teleop] log → {logpath}  (argv: {' '.join(sys.argv[1:])})")
+    except Exception as e:  # noqa: BLE001
+        print(f"[teleop] file log disabled: {e}")
+    setup = Setup(a.setup, arm=a.arm)
+    model = arm_models.get_model(a.arm)
+    print("[teleop] " + setup.summary())
+    cfg = TeleopConfig(v_lin_max=a.v_lin, v_ang_max=a.v_ang, a_lin_max=a.a_lin, a_ang_max=a.a_ang,
+                       frame=a.frame, imu_gain=(a.imu_gain if a.imu_gain is not None else 1.0), imu_rate_dps=a.imu_rate,
+                       imu_loop=(a.imu_loop or a.imu_checkpoint), imu_mode=("checkpoint" if a.imu_checkpoint else "continuous"), M=setup.M)
+    if a.liquid:
+        cfg.v_lin_max, cfg.a_lin_max, cfg.v_ang_max = 0.08, 0.25, 0.4
+    scfg = StreamConfig(rate_hz=a.rate, stream=a.stream, speed_percent=a.speed,
+                        tcp_xyz=tuple(a.tcp_xyz or setup.d["tcp_xyz"]), tcp_rpy=tuple(a.tcp_rpy or setup.d["tcp_rpy"]),
+                        up=np.asarray(a.up if a.up is not None else setup.d["up"], float))
+    if a.box is not None:
+        scfg.box_min, scfg.box_max = np.array(a.box[:3]), np.array(a.box[3:])
+    if a.ns_rate is not None:
+        scfg.ns_rate = a.ns_rate
+    tag_size = a.tag_size if a.tag_size is not None else setup.tag_size
+    import vision_d405 as vd  # noqa: WPS433
+    tag_sizes = dict(setup.tag_sizes)
+    tag_sizes.update(vd.parse_tag_sizes(a.tag_black, a.tag_overall, a.quiet_modules))
+    if a.save_tag_sizes and tag_sizes:
+        setup.set("tag_sizes_m", {str(k): v for k, v in tag_sizes.items()}, "per-tag sizes (CLI)")
+        print(f"[tags] per-tag sizes saved → {setup.path}")
+    cands = vd.parse_candidates(a.tag_candidates, a.tag_overall_candidates, a.quiet_modules) or setup.tag_size_candidates
+    if a.save_tag_sizes and (a.tag_candidates or a.tag_overall_candidates):
+        setup.set("tag_size_candidates_m", cands, "tag size candidates (CLI)")
+    tag_size_map = dict(tag_sizes, default=tag_size, candidates=cands)
+
+    mouse = SyntheticMouse() if a.synthetic_mouse else SpaceMouse()
+    if a.calib:
+        calib_mouse(mouse, cfg)
+        return
+
+    if a.dry_run:
+        if a.q0 is not None:
+            q0 = np.array(a.q0)
+        elif a.arm == "nero":
+            q0 = np.array([0.0, -1.2, 0.0, 1.6, 0.0, 0.3, 0.0])
+        else:
+            q0 = np.array([0.0, 1.635, -0.765, 0.0, 0.787, 0.0])     # Piper: tool down, 25 cm ahead, 15 cm up
+        robot = FakeRobot(q0)
+        print("[teleop] DRY RUN — no arm connected (real puck / IMU / camera are still used if given)")
+    elif a.sim:
+        from sim_bridge import UdpRobot  # noqa: WPS433
+        robot = UdpRobot(port=a.sim_port)
+        print(f"[teleop] SIM — Isaac Sim arm on udp:{a.sim_port}")
+    else:
+        robot = connect_real(a.can, a.fw, a.speed, a.stream, a.arm)
+    streamer = NeroStreamer(robot, scfg, model=model)      # only reads the joints here; nothing is sent before the loop
+
+    imu = level = None
+    if a.imu == "auto":
+        a.imu = wt901c.find_port(a.imu_baud, log=print)
+        if a.imu is None:
+            raise SystemExit("no WT901C found on /dev/ttyUSB* or /dev/ttyACM* (baud? tools/wt901c_check.py --list)")
+        print(f"[teleop] IMU auto-detected on {a.imu}")
+    if a.imu == "fake":
+        if not a.dry_run:
+            raise SystemExit("--imu fake is for --dry-run")
+        imu = wt901c.FakeIMU(lambda: streamer.fk(robot.q_actual())[0], np.eye(3), streamer.up)
+        print("[teleop] FAKE IMU (dry run): reports gravity from the fake arm's true pose (mounted as the stored calibration says)")
+    elif a.imu:
+        imu = wt901c.WT901C(a.imu, a.imu_baud)
+        time.sleep(0.3)
+    if imu is not None:
+        if setup.d.get("imu"):
+            level = setup.imu_level()
+        elif os.path.exists(a.imu_calib):
+            level = wt901c.ImuLevel.load(a.imu_calib)
+        else:
+            level = wt901c.ImuLevel(a_up_tool=setup.M @ [0.0, 0.0, 1.0])
+        if isinstance(imu, wt901c.FakeIMU):
+            imu.R_imu_tool = np.asarray(level.R_tool_imu, float).T       # consistent with the stored mount calibration
+        print(f"[teleop] IMU on {a.imu}: {imu.rate_hz():.0f} Hz, "
+              f"{'calibrated' if setup.imu_calibrated else 'NOT calibrated — press i (flat), then k'}; "
+              f"real-time correction {'CHECKPOINT mode (--imu-checkpoint: at hovers, before d, key L)' if a.imu_checkpoint else ('ON (--imu-loop)' if a.imu_loop else 'OFF — FK only, IMU calibrates (i/k) and monitors')}")
+        if imu.rate_hz() < 50:
+            print("[teleop] IMU rate is low — tools/wt901c_check.py --set-rate 200 --set-bandwidth 98")
+    camera = detector = None
+    if a.camera:
+        import vision_d405 as vd  # noqa: WPS433
+        d405 = vd.D405Camera()
+        detector = vd.TagDetector(d405.intrinsics(), tag_size_map)
+        camera = vd.CameraWorker(d405, detector, view=a.view, rotate=a.view_rotate)   # background grab + detect (+ window)
+        print(f"[teleop] D405 ready, tag sizes: {detector.describe()}" + (" — live window on (--view)" if a.view else ""))
+
+    gripper = None
+    if a.xl430:
+        from xl430_adapter import XL430TeleopGripper  # noqa: WPS433
+        gripper = XL430TeleopGripper(a.xl430, a.xl430_id, a.xl430_baud, a.xl430_force, a.xl430_object_mm,
+                                     home=not a.xl430_no_home, stop_load_pct=a.xl430_stop_load,
+                                     grasp_load_pct=a.xl430_grasp_load)
+        print("[teleop] XL430 gripper ready — g open/grip, [ ] gap -/+ 5 mm")
+    elif a.gripper and not (a.dry_run or a.sim):
+        gripper = Gripper(robot, force=a.gripper_force)
+        print(f"[teleop] gripper ready ({gripper.mode} mode, open {gripper.open_m*1e3:.0f} mm)")
+
+    with RawKeys() as keys:
+        tele = SpaceMouseTeleop(streamer, mouse, cfg, keys, imu=imu, level=level,
+                                imu_calib_path=a.imu_calib, camera=camera, detector=detector,
+                                tag_size=tag_size, T_tool_cam=setup.T_tool_cam, gripper=gripper,
+                                source="synthetic" if a.synthetic_mouse else "spacemouse",
+                                hud=not a.no_hud, setup=setup,
+                                auto_up=(a.up is None and not setup.was_set("up")))
+        if a.free:
+            tele.locked = False
+        tele.pre_back, tele.pre_up = a.pre_back, a.pre_up
+        tele.hover_m = a.hover_mm * 1e-3
+        tele.hover_back_m = a.hover_back_mm * 1e-3
+        tele.replay_speed = a.replay_speed
+        tele.replay_smooth = not a.replay_raw
+        tele.yaw_locked, tele.yaw_lock_on_hold = a.lock_yaw, not a.no_yaw_lock_on_hold
+        tele.replay_tol_m, tele.replay_qdot, tele.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
+        tele.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
+        if camera is not None and hasattr(camera, "latest_frame") and not a.no_depth_guard and tele.transit_m is not None:
+            from depth_guard import DepthGuard  # noqa: WPS433
+            tele.depth_guard = DepthGuard(camera, setup.T_tool_cam, streamer)
+            print(f"[teleop] transits fly {a.transit_mm:.0f} mm over the top, camera turned toward the motion, depth guard ON")
+        elif tele.transit_m is not None:
+            print(f"[teleop] transits fly {a.transit_mm:.0f} mm over the top (no depth guard)")
+        else:
+            print("[teleop] b/1-9: straight line to the pre-pose (no over-the-top transit; --transit-mm 100 to enable)")
+        try:
+            import stations as _stn  # noqa: WPS433
+            _stn.CURRENT_TAG_SIZE = (detector.size_known if detector is not None
+                                     else (lambda tid: tag_size_map.get(int(tid), tag_size)))
+            _names = _stn.list_stations()
+            if _names:
+                print(f"[teleop] stations: {', '.join(_names)}   (digit key = tag id, b = newest)")
+                _stale = [n for n in _names if not _stn.Station.load(n).check_tag_sizes(log=lambda *m: None)]
+                if _stale:
+                    print(f"[teleop] WARNING: tag_size_m changed (now {tag_size*1e3:.1f} mm) — these stations were taught "
+                          f"with another tag size and must be re-taught (h / j): {', '.join(_stale)}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[teleop] station check skipped: {e.__class__.__name__}: {e}")
+        tele.elbow_joint, tele.elbow_rate = a.elbow_joint, a.elbow_rate
+        if setup.d.get("q_pref") is not None and len(setup.d["q_pref"]) == streamer.n:
+            streamer.set_pref(setup.d["q_pref"])
+            print(f"[teleop] posture preference loaded: {np.round(np.degrees(streamer.q_pref)).astype(int).tolist()} (n to re-teach, N to clear)")
+        # first-run calibration: the arm moves along each TCP axis, you push the puck that way
+        first_run = setup is not None and not setup.mouse_map_set
+        want_calib = a.calib_mouse or (first_run and not a.no_calib_mouse and not a.dry_run
+                                       and not a.synthetic_mouse)
+        if want_calib:
+            print("[teleop] " + ("--calib-mouse: " if a.calib_mouse else
+                                 "no mouse map saved yet for this arm — ") +
+                  "running the MOUSE MAP wizard first (--no-calib-mouse to skip, m to redo later)")
+            if not tele.mouse_map(attempts=3):
+                print("[teleop] continuing with the " + ("saved" if setup.mouse_map_set else "default")
+                      + " mouse map — press m any time to try again")
+        if level is not None and not setup.imu_calibrated:
+            tele.level_ctrl = None            # no closed loop until the level reference exists
+        tele.run(seconds=a.seconds)
+    if camera is not None:
+        camera.close()
+
+
+if __name__ == "__main__":
+    main()
