@@ -70,6 +70,7 @@ class Demo:
         self.imu_mode = imu_mode                  # "continuous" | "checkpoint" (level once at arrival / before approach)
         self.confirm = confirm or (lambda msg: True)
         self.log = log
+        self.plate_detector = self.plate_camera = None
         self.stations = {}
         self.grids = {}
         self.report = []
@@ -225,11 +226,16 @@ class Demo:
         return res.ok
 
     def approach(self, st, speed=0.01):
+        speed = min(speed, 0.01)                       # recipe "speed" may ask for more; 10 mm/s is the cap
         if st.T_pre_grasp is None:
             self.log(f"[demo] {st.name} has no approach — skipping")
             return True
         if self.imu_mode == "checkpoint":
             self.level_checkpoint(f"before approaching {st.name}")
+        if getattr(st, "plate_reference", None) is not None:   # grid-slot views have no such field
+            from plate_vision import approach
+            self._set_leveling(False)
+            return approach(self.plate_detector, self.plate_camera, self.s, self.T_tool_cam, st, speed, self.log)
         if getattr(st, "anchors_grasp", None) and self.detect is not None:
             r = va.servo_descend(self.s, self.detect, st, self.T_tool_cam, v=min(speed, 0.01), w=0.1, log=self.log)
             self.log(f"[demo] {st.name} camera-guided descent: {r['steps']} steps, blind {r['blind_mm']:.0f} mm, "
@@ -239,9 +245,10 @@ class Demo:
         return va.apply_relative(self.s, st.T_pre_grasp_np, v=speed, w=0.1)
 
     def retreat(self, st, speed=0.01):
+        speed = min(speed, 0.01)
         if st.T_pre_grasp is None:
             return True
-        return va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=speed, w=0.15)
+        return va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=speed, w=0.1)
 
     def grip(self, action, settle=1.0):
         if self.gripper is None:
@@ -359,6 +366,7 @@ def main():
     ap.add_argument("--imu-checkpoint", action="store_true",
                     help="IMU leveling only at checkpoints (arrival at a station, before each approach); held in between")
     ap.add_argument("--imu-calib", default=os.path.join(_SRC, "data", "imu_calib.json"))
+    ap.add_argument("--plate-model", metavar="WEIGHTS", help="FastSAM .pt file for plate pick stations")
     ap.add_argument("--camera", action="store_true")
     ap.add_argument("--view", action="store_true", help="with --camera: live window with the detected tags")
     ap.add_argument("--view-rotate", type=int, default=180, choices=[0, 90, 180, 270], help="rotate the window (display only)")
@@ -393,6 +401,12 @@ def main():
     ap.add_argument("--tcp-xyz", type=float, nargs=3, default=None)
     ap.add_argument("--tcp-rpy", type=float, nargs=3, default=None)
     a = ap.parse_args()
+    plate_detector = None
+    if a.plate_model:
+        if not a.camera or a.dry_run:
+            ap.error("--plate-model requires a real --camera")
+        from plate_vision import PlateDetector
+        plate_detector = PlateDetector(a.plate_model)
 
     with open(a.recipe, encoding="utf-8") as f:
         steps = json.load(f)["steps"]
@@ -421,7 +435,7 @@ def main():
     scfg = StreamConfig(stream=a.stream, tcp_xyz=tuple(a.tcp_xyz or setup.d["tcp_xyz"]),
                         tcp_rpy=tuple(a.tcp_rpy or setup.d["tcp_rpy"]), up=setup.up)
 
-    detect = gripper = imu = level_ctrl = level = None
+    cam = detect = gripper = imu = level_ctrl = level = None
     if a.dry_run:
         robot, cam, imu = build_fake_world(scfg, names, [0, 0.012, 0, 0.018, 0, 0.02, 0.01], T_tool_cam, scfg.up,
                                            grid_steps=[s_ for s_ in steps if "grid" in s_], model=model)
@@ -462,6 +476,7 @@ def main():
 
     demo = Demo(streamer, detect, T_tool_cam, gripper, level_ctrl, imu, confirm,
                 imu_mode=("checkpoint" if a.imu_checkpoint else "continuous"))
+    demo.plate_detector, demo.plate_camera = plate_detector, cam
     demo.pre_back, demo.pre_up = a.pre_back, a.pre_up
     demo.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
     demo.replay_speed, demo._at_station = a.replay_speed, a.start_at

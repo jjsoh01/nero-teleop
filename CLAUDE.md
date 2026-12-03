@@ -19,7 +19,7 @@ bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liq
 bash tools/start.sh --no-imu-loop                  # IMU 모니터만
 bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
 ~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
-~/venv/bin/python tests/test_nero_offline.py                                                           # 코드 바꾼 뒤 항상
+~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision   # 코드 바꾼 뒤 항상
 ```
 픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
 티칭: `h`(픽 hover 저장+녹화) → 이동 → `w`(중간점) → 이동 → `j`(플레이스) → 되돌아가 `w`.
@@ -32,6 +32,7 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - `src/data/nero_setup.json` — 캘리브레이션(IMU 기준, 마운트, 카메라 외부파라미터, 마우스 매핑) + history. 손으로 고치지 말 것.
 - `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
 - `tools/rail.py` — 레일 CLI/대화형 (pyserial). 레일 처음 움직이는 테스트는 사용자가 옆에 있을 때.
+- `src/demo/plate_vision.py` — 투명 플레이트 림 검출(FastSAM 박스 프롬프트 + 림 평면 투영)로 픽 hover에서 XY/yaw 1회 보정. `--plate-model/--plate-pick-id/--plate-roi/--plate-rim-mm`, 키 `V`(원본 프레임 저장), `tools/plate_check.py`. `ultralytics`는 venv에 **아직 미설치**(torch 포함, 큼). 테스트 `tests/test_plate_vision.py`(unittest, 모델 불필요).
 - `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.
 
 ## 설계 원칙 (사용자 결정, 되돌리지 말 것)

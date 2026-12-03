@@ -334,6 +334,7 @@ class SpaceMouseTeleop:
         self.replay_speed = 3.0                   # raw replay speed-up (only with replay_smooth = False)
         self.replay_smooth = True                 # replay the smoothed, re-timed version of the recorded drive
         self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 0.25, 0.5
+        self.plate_detector = self.plate_settings = self.plate_pick_id = None
         self.depth_guard = None                   # set in main when the camera worker is present
         self.elbow_joint = 3                      # , . : null-space nudge on this joint (1-based) = elbow swivel
         self.elbow_rate = 0.4                     # rad/s while a key is held (terminal key repeat)
@@ -738,7 +739,7 @@ class SpaceMouseTeleop:
                    "t": self.save_station, "a": self.set_approach,
                    "r": lambda: self.toggle_record("path"), "e": lambda: self.toggle_record("episode"),
                    "g": self.gripper_toggle, "i": self.imu_set_level, "k": self.imu_fit_mount,
-                   "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
+                   "V": self.save_camera_frame, "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
                    "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True)}
@@ -883,6 +884,21 @@ class SpaceMouseTeleop:
         else:
             lines.append("no station yet  [t = save station]")
         self.camera.overlay = lines
+
+    def save_camera_frame(self):
+        if not hasattr(self.camera, "latest_frame"):
+            print("[camera] no D405 frame")
+            return
+        import cv2
+        frame, _, _, timestamp = self.camera.latest_frame()
+        if frame is None or time.monotonic() - timestamp > 0.4:
+            print("[camera] no fresh D405 frame")
+            return
+        directory = os.path.join(DATA_DIR, "logs")
+        os.makedirs(directory, exist_ok=True)
+        filename = "hover_" + _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".png"
+        path = os.path.join(directory, filename)
+        print(f"[camera] {path}" if cv2.imwrite(path, frame) else "[camera] saving image failed")
 
     def show_tags(self):
         import visual_align as va  # noqa: WPS433
@@ -1064,6 +1080,25 @@ class SpaceMouseTeleop:
                               note=f"{kind} hover-teach {self.hover_m*1e3:.0f} mm above the grasp pose ({self.source})",
                               detections=detections, detections_grasp=grasp_dets)
         stn.set_approach(st, p_grasp, R_grasp)
+        previous_plate = (kind == "pick" and name in stn.list_stations()
+                          and stn.Station.load(name).plate_reference is not None)
+        if kind == "pick" and (self.plate_pick_id is not None or previous_plate):
+            from plate_vision import observe
+            try:
+                if self.plate_pick_id is None:
+                    raise ValueError("existing plate station: supply --plate-pick-id when re-teaching")
+                if tid != self.plate_pick_id:
+                    raise ValueError(f"primary hotel tag is {tid}, expected {self.plate_pick_id}")
+                center, axis = observe(self.plate_detector, self.camera, self.s, self.T_tool_cam,
+                                       st, self.plate_settings)
+            except (ValueError, RuntimeError) as exc:
+                self._wizard_end()
+                self._sync_target()
+                self._release_level("plate teach aborted")
+                self.path_rec = None
+                print(f"[plate] station not saved: {exc}")
+                return
+            st.plate_reference = dict(self.plate_settings, center=center.tolist(), axis=axis.tolist())
         path = st.save()
         self._finish_path_recording(st, p_grasp)
         self.last_station = st
@@ -1075,7 +1110,9 @@ class SpaceMouseTeleop:
         key = str(tid) if tid <= 9 else f"b (tag {tid} > 9: use 0 to list, b = newest)"
         print(f"[teleop] {name} saved at the hover pose (tags {', '.join(str(d[0]) for d in detections)}, primary {tid} at "
               f"{np.linalg.norm(T_avg[:3, 3])*1e3:.0f} mm) with approach {np.round(dp, 1)} mm (tool frame) → {path}")
-        if grasp_dets:
+        if st.plate_reference is not None:
+            print("[plate]   d will check the rim at hover before the taught descent")
+        elif grasp_dets:
             print(f"[teleop]   grasp-pose snapshot: tags {', '.join(str(d[0]) for d in grasp_dets)} "
                   f"({np.linalg.norm(np.asarray(grasp_dets[0][2])[:3, 3])*1e3:.0f} mm) → d will descend with the camera watching")
         else:
@@ -1096,9 +1133,9 @@ class SpaceMouseTeleop:
         d = os.path.join(DATA_DIR, "recipes")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"{pick}_{place}.json")
-        steps = [{"return": pick}, {"approach": pick, "speed": 0.03}, {"gripper": "close", "wait": 1.0},
-                 {"retreat": pick, "speed": 0.05}, {"return": place}, {"approach": place, "speed": 0.03},
-                 {"gripper": "open", "wait": 1.0}, {"retreat": place, "speed": 0.05}]
+        steps = [{"return": pick}, {"approach": pick, "speed": 0.01}, {"gripper": "close", "wait": 1.0},
+                 {"retreat": pick, "speed": 0.01}, {"return": place}, {"approach": place, "speed": 0.01},
+                 {"gripper": "open", "wait": 1.0}, {"retreat": place, "speed": 0.01}]
         with open(path, "w", encoding="utf-8") as f:
             json.dump(dict(comment=f"auto: {pick} → {place} (teleop h/j); 'return' replays the recorded drive when one exists",
                            steps=steps), f, indent=2)
@@ -1245,6 +1282,13 @@ class SpaceMouseTeleop:
             self.level_checkpoint(f"before descending into {st.name}", force=True)
             self._fold_trim()
         self._freeze_level("entering the jig")
+        if st.plate_reference is not None:
+            from plate_vision import approach
+            ok = approach(self.plate_detector, self.camera, self.s, self.T_tool_cam, st, speed=0.01)
+            self._wizard_end()
+            self._sync_target()
+            print("[plate] at grasp pose" if ok else "[plate] grasp pose not reached")
+            return
         if st.anchors_grasp and self.camera is not None:
             r = va.servo_descend(self.s, self.detect_tags, st, self.T_tool_cam, v=0.01, w=0.1, log=lambda *m: None)
             self.s.hold(0.4)
@@ -1670,6 +1714,12 @@ def _parse():
     ap.add_argument("--imu-checkpoint", action="store_true",
                     help="IMU leveling only at checkpoints: once at the hover after a station move / replay, once right before "
                          "d (descend), and on key L — the correction is then held. No continuous loop while driving.")
+    ap.add_argument("--plate-model", metavar="WEIGHTS", help="FastSAM .pt file for plate stations")
+    ap.add_argument("--plate-pick-id", type=int, help="teach this fixed hotel tag with plate correction on h")
+    ap.add_argument("--plate-roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"),
+                    help="box around the plate in the raw unrotated hover image")
+    ap.add_argument("--plate-rim-mm", type=float, help="rim height minus hotel tag center height in mm")
+    ap.add_argument("--plate-size-mm", nargs=2, type=float, default=(127.76, 85.48), metavar=("LONG", "SHORT"))
     ap.add_argument("--camera", action="store_true", help="D405 + AprilTag for station teaching")
     ap.add_argument("--view", action="store_true", help="with --camera: live window with the detected tags")
     ap.add_argument("--view-rotate", type=int, default=180, choices=[0, 90, 180, 270],
@@ -1748,6 +1798,18 @@ class _Tee:
 
 def main():
     a = _parse()
+    plate_detector = None
+    if a.plate_pick_id is not None:
+        if not (a.plate_model and a.plate_roi and a.plate_rim_mm is not None):
+            raise SystemExit("plate teaching requires --plate-model, --plate-roi and --plate-rim-mm")
+        if not (all(np.isfinite(a.plate_size_mm)) and a.plate_size_mm[0] > a.plate_size_mm[1] > 0
+                and np.isfinite(a.plate_rim_mm)):
+            raise SystemExit("invalid plate dimensions or rim height")
+    if a.plate_model:
+        if not a.camera:
+            raise SystemExit("--plate-model requires --camera")
+        from plate_vision import PlateDetector
+        plate_detector = PlateDetector(a.plate_model)
     try:
         logdir = os.path.join(DATA_DIR, "logs")
         os.makedirs(logdir, exist_ok=True)
@@ -1861,6 +1923,8 @@ def main():
                                 source="synthetic" if a.synthetic_mouse else "spacemouse",
                                 hud=not a.no_hud, setup=setup,
                                 auto_up=(a.up is None and not setup.was_set("up")))
+        tele.plate_detector, tele.plate_pick_id = plate_detector, a.plate_pick_id
+        tele.plate_settings = dict(roi=a.plate_roi, rim_mm=a.plate_rim_mm, size_mm=a.plate_size_mm)
         if a.free:
             tele.locked = False
         tele.pre_back, tele.pre_up = a.pre_back, a.pre_up

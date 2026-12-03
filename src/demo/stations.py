@@ -58,6 +58,8 @@ class Station:
     note: str = ""
     saved_at: str = field(default_factory=lambda: _dt.datetime.now().isoformat(timespec="seconds"))
 
+    plate_reference: dict | None = None     # measured at a markerless plate pick hover
+
     # -- numpy views ---------------------------------------------------------
     @property
     def q_np(self):

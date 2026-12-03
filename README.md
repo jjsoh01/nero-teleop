@@ -98,7 +98,7 @@ python tools/tag_check.py --view --tag-overall 12:30.2 --save-tag-sizes         
 bash tools/start.sh --camera --view --xl430
 #  ① 집는 자세(그리퍼 열린 채)에서 h : 15 mm 상승(--hover-mm) → 태그 → pick_7 저장(집는 자세는 approach) → 드라이브 녹화 시작
 #  ② 편한 중간 지점까지 이동 → w : pick_7 → mid 경로 저장, 녹화 중지
-#  ③ 랙에 딱 들어가는 자세까지 조심히 이동 → j : 30 mm 상승 → 태그 → place_8 저장 → 녹화 시작
+#  ③ 랙에 딱 들어가는 자세까지 조심히 이동 → j : 15 mm 상승(--hover-mm, h 와 같음) → 태그 → place_8 저장 → 녹화 시작
 #  ④ 아까 중간 지점 근처로 되돌아가 → w : place_8 → mid 저장 + 자동으로 pick_7→mid + 역순(mid→place_8) 을 이어 붙여
 #     path_pick_7_to_place_8 생성(두 중간점 차이는 브릿지로 잇고 재생 때 스무딩) + 레시피 pick_7_place_8.json
 #  재생: 7 → d → g → u → 8 (이어 붙인 경로를 다듬어 재생 → 태그 정렬) → d → g → u → 7 (같은 경로를 거꾸로 재생해서 복귀)
@@ -327,3 +327,37 @@ using the FakeIMU/FakeCamera of `--dry-run` for those parts).
 locked, fine, buttons, ik_ok, gripper_open, imu_accel, imu_gyro, imu_angle,
 imu_tilt_deg` per cycle. `p, R` (absolute TCP target) is the action label for
 imitation learning; add camera frames with a separate recorder joined on `t`.
+
+## 호텔에서 투명 24/96웰 플레이트 픽 보정 (선택)
+
+호텔에 고정된 AprilTag로 hover에 정렬한 뒤, FastSAM과 OpenCV로 플레이트 **본체 림**을 찾아 평면 이동과 yaw를 보정한다. 두 규격 모두 바깥 림을 사용한다. 웰 개수 판별, 가려진 모서리 복원, 파지 후 미끄러짐 측정은 지원 범위 밖이다. 정확도는 실제 카메라 시점에서 측정해야 한다.
+
+### 사진부터 확인
+
+기존 텔레옵을 `--camera`로 실행하고 정지한 hover에서 **대문자 V**를 누르면 화면 회전과 오버레이를 적용하기 전 사진이 `src/data/logs/hover_*.png`로 저장된다. 독립적인 Python 환경에서 사진만으로도 검출을 볼 수 있다. 텔레옵에도 적용할 때는 `tools/start.sh`가 사용하는 Python 환경에 같은 패키지를 설치한다. 기존 OpenCV AprilTag 지원도 유지한다.
+
+```bash
+python -m pip install 'ultralytics>=8.3,<9'
+mkdir -p ~/models
+curl -fL https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-s.pt -o ~/models/FastSAM-s.pt
+python tools/plate_check.py --model ~/models/FastSAM-s.pt --image hover.png
+```
+
+사진 경로는 실제 저장된 파일로 바꾼다. 한 칸의 플레이트 전체를 감싸도록 박스를 그리고 Enter를 누르면 ROI와 픽셀 중심을 출력하고, 검출한 네 변을 보여준다. 끝점이 실제 본체 네 모서리에 맞는지 확인한다. ROI는 원본 영상의 `X Y 폭 높이`다. GUI가 없으면 `--roi X Y W H --output overlay.png`를 지정한다. `--image`를 생략하면 다른 프로세스가 사용 중이지 않은 D405에서 한 프레임을 읽는다. 이 도구는 로봇에 연결하지 않는다.
+
+### 티칭과 재생
+
+현장값으로 아래 환경변수를 설정한다. `TAG_ID`는 호텔 프레임에 붙인 태그 ID, `ROI`는 미리보기에서 출력한 네 정수다. `RIM_MM`은 **세계 수직 방향으로 본체 림 높이에서 태그 중심 높이를 뺀 값(mm)**이다. 림이 낮으면 음수다. 태그의 영상 y좌표 또는 카메라로부터의 거리를 쓰지 않는다. 태그 크기, 세계 수직 및 카메라 장착변환은 해당 설치에서 보정한 값을 사용한다.
+
+```bash
+bash tools/start.sh --camera --view --xl430 --plate-model ~/models/FastSAM-s.pt \
+  --plate-pick-id "${TAG_ID:?set fixed hotel tag ID}" --plate-roi ${ROI:?set X Y W H} \
+  --plate-rim-mm "${RIM_MM:?set measured signed height in mm}"
+```
+
+- 플레이트를 호텔에 둔 채 그리퍼를 연 상태로 정상 파지 위치에 맞추고 `h`를 누른다. 그리퍼만 hover로 올라가야 한다. 지정한 태그가 주 태그이고 완전한 림이 검출된 경우에만 해당 `pick_*.json`에 기준을 저장한다. 본체 림 실측이 기본 127.76 × 85.48 mm와 다르면 `--plate-size-mm 긴변 짧은변`을 지정한다. 다른 종류의 픽을 티칭할 때는 별도로 실행한다.
+- 수동 재생은 기존 실행 옵션에 `--plate-model ~/models/FastSAM-s.pt`를 추가하고 **스테이션 복귀 → d → g → u** 순서로 진행한다. 레시피도 `run_demo.py --camera --plate-model ~/models/FastSAM-s.pt`를 기존 인자와 함께 사용한다. ROI, 림 높이, 기준 자세는 스테이션에서 읽는다.
+- 플레이트 기준이 있는 픽에서는 태그 정렬 후 같은 프레임의 고정 태그와 플레이트 외곽을 사용한다. 최대 한 번의 XY/yaw 이동 후 새 영상의 잔차가 1 mm와 0.5° 이내일 때만 저장된 상대 접근을 실행한다. 이는 검출 결과의 허용값이다. 기존 태그 하강 정렬을 다시 수행하면 물체 보정이 취소되므로 이 픽에서만 상대 접근을 사용한다. 수동 운전에서는 `at grasp pose`를 확인한 뒤 `g`를 누른다.
+- 림이 선반/핑거에 가려지거나, 크기가 맞지 않거나, 고정 태그를 잃거나, TCP 보정이 8 mm 또는 4°를 넘으면 하강을 중단한다. 보정 이동의 충돌 여유는 실제 슬롯 기준으로 확인한다. 모델 옵션이 없는 기존 스테이션과 플레이스는 기존 경로를 사용한다.
+
+이 구현은 RoboCulture의 플레이트 외곽 정렬 방법에서 아이디어를 얻어 NERO용으로 새로 작성했다. FastSAM의 박스 프롬프트, 태그 기준 수평면 투영, 림 실측 검증을 사용한다. FastSAM 가중치는 별도로 받는다. [RoboCulture 논문/코드](https://github.com/ac-rad/roboculture) · [Ultralytics FastSAM](https://docs.ultralytics.com/models/fast-sam/)
