@@ -17,6 +17,8 @@ import unittest
 _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, os.path.join(_SRC, "demo"))
 
+import numpy as np  # noqa: E402
+import rail_path  # noqa: E402
 import rail_remote as rr  # noqa: E402
 
 
@@ -291,6 +293,93 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(job["done"].is_set())
         self.assertFalse(job["ok"])
         self.assertFalse(self.jetson.health()[0])
+
+
+class _FakeRailClient(rr._RailBase):
+    """In-process rail for the path tests: moves finish after `dur` seconds."""
+    mode = "fake"
+
+    def __init__(self, pos="SW2", dur=0.2):
+        super().__init__(log=quiet)
+        self.pos, self.dur, self.log_ = pos, dur, []
+
+    def connected(self):
+        return True
+
+    def why_down(self):
+        return ""
+
+    def _send_move(self, job):
+        self.log_.append(("start", job["target"]))
+        threading.Timer(self.dur, lambda: self._finish(job, True, "ok", pos=job["target"])).start()
+
+    def _send_stop(self):
+        self.log_.append(("stop",))
+
+
+class RailPathTest(unittest.TestCase):
+    def rec(self):
+        n = 30
+        q = np.zeros((n, 7))
+        q[:, 0] = np.linspace(0, 1, n)
+        return dict(t=np.arange(n) * 0.1, q=q, rail0="SW2",
+                    rail_events=[{"i_s": 10, "i_d": 18, "from": "SW2", "to": "SW1", "ok": True}])
+
+    def test_reverse_and_trim(self):
+        ev, r0 = rail_path.reverse(self.rec()["rail_events"], 30, "SW2")
+        self.assertEqual(r0, "SW1")
+        self.assertEqual(ev, [{"i_s": 11, "i_d": 19, "from": "SW1", "to": "SW2", "ok": True}])
+        ev2, start = rail_path.trim(self.rec()["rail_events"], "SW2", 12)     # started during the rail move
+        self.assertEqual((ev2, start), ([], "SW1"))
+        ev3, start = rail_path.trim(self.rec()["rail_events"], "SW2", 5)
+        self.assertEqual((ev3[0]["i_s"], ev3[0]["i_d"], start), (5, 13, "SW2"))
+        fin = rail_path.finalize([{"i_s": 3, "i_d": None, "from": "SW1", "to": "SW2"}, {"i_s": 50, "i_d": 52}], 20)
+        self.assertEqual([(e["i_s"], e["i_d"]) for e in fin], [(3, 19)])
+
+    def test_replay_order(self):
+        rail = _FakeRailClient("SW3")                        # not where the drive starts
+        calls = []
+
+        def smooth(t, q):
+            calls.append(("smooth", round(float(q[0, 0]), 3), round(float(q[-1, 0]), 3), list(rail.log_)))
+            return True
+
+        def raw(t, q):
+            calls.append(("raw", len(q), rail.busy()))
+            return True
+        ok, msg = rail_path.replay(self.rec(), rail, smooth, raw, lambda dt: time.sleep(dt), log=quiet)
+        self.assertTrue(ok, msg)
+        self.assertEqual(rail.log_, [("start", "SW2"), ("start", "SW1")])   # first to the drive's start, then the event
+        self.assertEqual(calls[0][0], "smooth")
+        self.assertEqual(calls[0][3], [("start", "SW2")])                  # rail at the start BEFORE the arm moved
+        self.assertEqual(calls[1], ("raw", 9, True))                       # samples 10..18 while the rail runs
+        self.assertEqual(calls[2][0], "smooth")
+        self.assertEqual(rail.pos, "SW1")
+
+    def test_refusals(self):
+        self.assertIn("--rail-listen", rail_path.check(self.rec(), None))
+        bad = self.rec()
+        bad["rail_events"][0]["ok"] = False
+        self.assertIn("again", rail_path.check(bad, _FakeRailClient()))
+        self.assertIsNone(rail_path.check(dict(t=[0, 1], q=[[0] * 7] * 2), None))   # old drives without rail
+
+    def test_stations_roundtrip(self):
+        import tempfile
+        import stations as stn
+        r = self.rec()
+        with tempfile.TemporaryDirectory() as d:
+            stn.save_path("pick_1", "place_2", r["t"], r["q"], directory=d, rail0="SW2", rail_events=r["rail_events"])
+            fwd, rev = stn.load_path_any("pick_1", "place_2", d)
+            self.assertFalse(rev)
+            self.assertEqual(fwd["rail_events"][0]["to"], "SW1")
+            back, rev = stn.load_path_any("place_2", "pick_1", d)
+            self.assertTrue(rev)
+            self.assertEqual(back["rail0"], "SW1")
+            self.assertEqual(back["rail_events"][0]["to"], "SW2")
+            q_now = back["q"][15]                                          # arm in the middle of the drive
+            tr, _ = stn.trim_path_to_start(back, q_now)
+            self.assertEqual(tr["rail0"], "SW2")                           # the reversed rail move lies behind
+            self.assertEqual(tr["rail_events"], [])
 
 
 if __name__ == "__main__":

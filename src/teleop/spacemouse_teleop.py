@@ -386,7 +386,6 @@ class SpaceMouseTeleop:
         self._last_tags = {}
         self.rail = None                          # rail_remote.RailRemote / RailLocal (--rail-listen / --rail-port)
         self._rail_armed_t = 0.0                  # x pressed: the next 1/2/3 within 3 s moves the rail
-        self._rail_pending = None                 # rail move started by a station return, align waits for it
         self.s.on_resync = self._after_resync
         self._sync_target()
 
@@ -807,10 +806,25 @@ class SpaceMouseTeleop:
         print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3 (down end) within 3 s;  X = stop")
 
     def rail_key(self, k):
+        rec = self.path_rec
+        pos0 = self.rail.pos
+        ev = None
+
         def done(job):
-            print(f"\n[teleop] rail {'OK' if job['ok'] else 'FAILED'}: {job['msg']}")
+            if ev is not None:
+                ev.update(i_d=len(rec["t"]), t_d=time.monotonic(), ok=bool(job["ok"]))
+            print(f"\n[teleop] rail {'OK' if job['ok'] else 'FAILED'}: {job['msg']}"
+                  + ("" if job["ok"] or ev is None else "  — the drive being recorded is now unusable (re-teach it)"))
+        if rec is not None and pos0 is None:
+            print("[teleop] rail position unknown — a rail move inside a recorded drive needs a known start; not moving")
+            return
         job, msg = self.rail.start(f"sw{k}", on_done=done)
-        print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, X = stop" if job else ""))
+        if job is not None and rec is not None:
+            ev = dict(i_s=len(rec["t"]), i_d=None, t_s=time.monotonic(), t_d=None, ok=True,
+                      cmd=job["cmd"], **{"from": pos0, "to": job["target"]})
+            rec.setdefault("rail_events", []).append(ev)
+        print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, X = stop" if job else "")
+              + (f"  [recorded in the drive from {rec['from']}]" if ev is not None else ""))
 
     def rail_stop(self):
         if self.rail is None:
@@ -830,38 +844,18 @@ class SpaceMouseTeleop:
             return None
         return self.rail.pos
 
-    def _rail_begin(self, st):
-        """Station return: start the rail toward the station's sensor (the arm moves meanwhile).
-        → False = do not go (rail refused / busy)."""
-        self._rail_pending = None
+    def _rail_to(self, st, when):
+        """The arm rides on the rail: bring the rail to the station's sensor with the arm standing still
+        (moves recorded inside a drive are replayed by rail_path instead). → ok to continue."""
         need = getattr(st, "rail", None)
-        if need is None:
+        if need is None or (self.rail is not None and self.rail.pos == need):
             return True
         if self.rail is None:
-            print(f"[teleop] {st.name} was taught with the rail at {need}; no rail connected (--rail-listen) — going anyway")
-            return True
-        if self.rail.busy():
-            print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or X to stop it")
+            print(f"[teleop] {st.name} was taught with the rail at {need} — no rail connected (--rail-listen / --rail-port); not going")
             return False
-        job, msg = self.rail.start(need)
-        if job is None:
-            if msg.startswith("rail already at"):
-                return True
-            print(f"[teleop] {st.name} needs the rail at {need}: {msg} — not going")
-            return False
-        print(f"[teleop] {msg} for {st.name} (the arm moves meanwhile; the alignment waits for the rail)")
-        self._rail_pending = job
-        return True
-
-    def _rail_finish(self):
-        """Wait (arm held) for the rail move started by _rail_begin. → ok."""
-        job, self._rail_pending = self._rail_pending, None
-        if job is None:
-            return True
-        if not job["done"].is_set():
-            print(f"[teleop] waiting for the rail ({self.rail.status_line()}) …")
-        ok, msg = self.rail.wait(job, idle=self.s.hold)
-        print(f"[teleop] rail {'at ' + str(job['target']) if ok else 'FAILED: ' + msg}")
+        print(f"[teleop] rail to {need} for {st.name} {when} (now {self.rail.pos or 'unknown'}; arm holds)")
+        ok, msg = self.rail.goto(need, idle=self.s.hold)
+        print(f"[teleop] rail {'at ' + need if ok else 'FAILED: ' + msg}")
         return ok
 
     def resync(self):
@@ -1070,17 +1064,16 @@ class SpaceMouseTeleop:
                 st = stn.Station.load(names[-1])
         if self.camera is not None and st.anchor is not None and not self._vision_ok(f"go back to {st.name} + align"):
             return
-        if not self._rail_begin(st):
+        if self.rail is not None and self.rail.busy():
+            print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or X to stop it")
             return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
         if self.last_station is not None and self.last_station.name != st.name:
-            r = self.replay_transit(st)
+            r = self.replay_transit(st)            # the recorded drive moves the rail where it was taught
             if r is not None:
-                self._rail_pending = None             # (failed replay: the rail still finishes its own move)
                 return
-        if not self._rail_finish():
-            self._release_level("rail failed")
-            print(f"[teleop] {st.name}: rail did not reach {st.rail} — arm not moved")
+        if not self._rail_to(st, "before the arm moves"):
+            self._release_level("rail")
             return
         self.last_station = st
         tags_s = ", ".join(str(a.tag_id) for a in st.all_anchors) or "no tag"
@@ -1235,7 +1228,8 @@ class SpaceMouseTeleop:
         self._wizard_end()
         self._sync_target()
         self._release_level("station saved")
-        self.path_rec = dict(**{"from": name}, t=[], q=[])       # record the drive to the NEXT station
+        self.path_rec = dict(**{"from": name}, t=[], q=[], rail_events=[],                # record the drive to the NEXT station
+                             rail0=self.rail.pos if self.rail is not None else None)
         dp = st.T_pre_grasp_np[:3, 3] * 1e3
         key = str(tid) if tid <= 9 else f"b (tag {tid} > 9: use 0 to list, b = newest)"
         print(f"[teleop] {name} saved at the hover pose ({'rail ' + st.rail + ', ' if st.rail else ''}tags {', '.join(str(d[0]) for d in detections)}, primary {tid} at "
@@ -1283,7 +1277,8 @@ class SpaceMouseTeleop:
             return
         name_from = rec["from"]
         t, q = np.asarray(rec["t"]), np.asarray(rec["q"])
-        path = stn.save_path(name_from, "mid", t - t[0], q, note=f"drive from {name_from} to the mid waypoint ({len(q)} samples)")
+        path = stn.save_path(name_from, "mid", t - t[0], q, note=f"drive from {name_from} to the mid waypoint ({len(q)} samples)",
+                             rail0=rec.get("rail0"), rail_events=rec.get("rail_events"))
         self.path_rec = None
         print(f"[teleop] mid waypoint: drive {name_from} → mid saved ({t[-1]-t[0]:.1f} s) → {path}")
         if name_from.startswith("pick_"):
@@ -1323,10 +1318,24 @@ class SpaceMouseTeleop:
         q_hover = stn.Station.load(place_name).q_np                 # end exactly at the place hover joints
         q = np.vstack([qA, qB, q_hover])
         t = np.concatenate([tA, tA[-1] + t_bridge + tB, [tA[-1] + t_bridge + tB[-1] + 0.5]])
+        import rail_path  # noqa: WPS433
+        ev = rail_path.events(A)
+        railA_end = rail_path.rail_end(A)
+        if B is not None:
+            evB, railB0 = rail_path.reverse(B.get("rail_events") or [], len(qB), B.get("rail0"))
+        else:
+            evB, railB0 = [], stn.Station.load(place_name).rail
+        if railA_end is not None and railB0 is not None and railA_end != railB0:
+            print(f"[teleop] rail: {pick} → mid ends at {railA_end}, the place half starts at {railB0} — "
+                  f"the rail moves at the mid point (during the bridge)")
+            ev.append(dict(i_s=len(qA) - 1, i_d=len(qA), t_s=None, t_d=None, ok=True, cmd="",
+                           **{"from": railA_end, "to": railB0}))
+        ev += rail_path.shift(evB, len(qA))
         pA, pB = self.s.fk(qA[-1])[1], self.s.fk(qB[0])[1]
         path = stn.save_path(pick, place_name, t, q,
                              note=f"pick→mid + {how}; mid poses {np.linalg.norm(pA-pB)*1e3:.0f} mm / "
-                                  f"{math.degrees(gap):.0f} deg apart, bridged over {t_bridge:.1f} s")
+                                  f"{math.degrees(gap):.0f} deg apart, bridged over {t_bridge:.1f} s",
+                             rail0=A.get("rail0"), rail_events=ev)
         print(f"[teleop] transit {pick} → {place_name} composed via the mid point: {t[-1]:.1f} s, mid poses "
               f"{np.linalg.norm(pA-pB)*1e3:.0f} mm / {math.degrees(gap):.0f}° apart (bridged) → {path}")
         self._write_recipe(pick, place_name)
@@ -1350,7 +1359,8 @@ class SpaceMouseTeleop:
         t_out = np.concatenate([t_cut, [t_end]]) - t_cut[0]
         q_out = np.vstack([q_cut, st_to.q_np])
         path = stn.save_path(rec["from"], st_to.name, t_out, q_out,
-                             note=f"spacemouse drive, {len(q)} samples, cut at {k}/{len(q)} (last >= {self.hover_m*1e3:.0f} mm above the grasp)")
+                             note=f"spacemouse drive, {len(q)} samples, cut at {k}/{len(q)} (last >= {self.hover_m*1e3:.0f} mm above the grasp)",
+                             rail0=rec.get("rail0"), rail_events=rec.get("rail_events"))
         print(f"[teleop] transit path {rec['from']} → {st_to.name} saved: {t_out[-1]:.1f} s of drive "
               f"({len(q_out)} pts, {len(q)-k} trailing samples replaced by the aligned descend) → {path}")
 
@@ -1369,27 +1379,43 @@ class SpaceMouseTeleop:
             print(f"[teleop] starting the route at the point nearest the arm ({skipped:.1f} s of it lies behind us)")
         if len(rec["q"]) < 2:
             return None
-        if self.replay_smooth:
-            import path_smooth as psm  # noqa: WPS433
-            t_r, q_r, info = psm.smooth_path(rec["t"], rec["q"], self.s.fk, tol_m=self.replay_tol_m,
-                                             qdot_max=self.replay_qdot, qddot_max=self.replay_qddot, dt=self.s.dt)
-            self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: smoothed drive, {info['waypoints']} waypoints, "
-                               f"{info['duration_s']:.1f} s (recorded {info['raw_duration_s']:.1f} s), "
-                               f"max {info['max_dev_mm']:.0f} mm off your path")
-            ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print)
-        else:
-            self._wizard_begin(f"REPLAY recorded drive {name_from} → {st_to.name} x{self.replay_speed:.0f}")
-            ok, eff = self.s.follow_joint_path(rec["q"], rec["t"], speedup=self.replay_speed, log=print)
+        import rail_path  # noqa: WPS433
+        why = rail_path.check(rec, self.rail)
+        if why:
+            print(f"[teleop] {name_from} → {st_to.name}: {why} — not moving")
+            return False
+        n_ev = len(rail_path.events(rec))
+        eff = self.replay_speed
+
+        def follow_smooth(t, q):
+            nonlocal eff
+            if self.replay_smooth:
+                import path_smooth as psm  # noqa: WPS433
+                t_r, q_r, info = psm.smooth_path(t, q, self.s.fk, tol_m=self.replay_tol_m, qdot_max=self.replay_qdot,
+                                                 qddot_max=self.replay_qddot, dt=self.s.dt)
+                print(f"[teleop]   smoothed: {info['waypoints']} waypoints, {info['duration_s']:.1f} s "
+                      f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path")
+                ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print)
+            else:
+                ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print)
+            return ok
+
+        def follow_raw(t, q):                      # while the rail runs: the taught motion at the taught pace
+            ok, _ = self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=print)
+            return ok
+
+        self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: {'smoothed' if self.replay_smooth else f'x{self.replay_speed:.0f}'} drive, "
+                           f"recorded {rec['t'][-1]:.1f} s" + (f", {n_ev} rail move(s) at the taught points" if n_ev else ""))
+        ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=print)
         self.s.hold(0.4)
         if not ok:
             self._wizard_end()
             self._sync_target()
-            print(f"[teleop] replay stopped: {self.s.last_reject}")
+            print(f"[teleop] replay stopped: {msg}" + (f" ({self.s.last_reject})" if self.s.last_reject else ""))
             return False
-        if not self._rail_finish():
+        if not self._rail_to(st_to, "after the drive"):
             self._wizard_end()
             self._sync_target()
-            print(f"[teleop] {st_to.name}: drive replayed but the rail did not reach {st_to.rail} — no align")
             return False
         self.last_station = st_to
         res = va.align(self.s, self.detect_tags, st_to, self.T_tool_cam, log=print) if self.camera is not None else None   # same align + tolerances as b / digit return; iterations shown
@@ -1926,7 +1952,7 @@ def _parse():
                          "'auto' or a port like /dev/ttyACM1. Works in --dry-run too.")
     ap.add_argument("--xl430-id", type=int, default=1, help="Dynamixel ID (XM430-W350 as found: 1)")
     ap.add_argument("--xl430-baud", type=int, default=57600, help="bus baud rate (XM430-W350 as found: 57600)")
-    ap.add_argument("--xl430-force", type=float, default=None, help="g output limit %% = squeeze force (default 10; the startup line prints it)")
+    ap.add_argument("--xl430-force", type=float, default=None, help="g output limit %% = squeeze force (default 7; the startup line prints it)")
     ap.add_argument("--xl430-object-mm", type=float, default=0.0, help="object width for g (0 = close fully)")
     ap.add_argument("--xl430-no-home", action="store_true", help="do not home at start (jaws will not move until you home)")
     ap.add_argument("--xl430-stop-load", type=float, default=None,

@@ -26,8 +26,9 @@ max_iters, wait (s).
 Rail (--rail-listen HOST:PORT with tools/rail_pc.py on the PC, or --rail-port auto):
     {"rail": "sw2"}            move the rail to photo sensor 2 and wait for it (timeout 75 s)
     {"rail": "d,3"}            timed move (position becomes unknown)
-A "return" to a station taught with the rail at a sensor moves the rail there first
-(during the recorded drive; the alignment waits for it).
+The arm rides on the rail: a "return" replays the rail moves recorded inside the drive at the
+taught points (rail_path.py); without a recorded drive the rail goes to the station's sensor
+first, arm still.
 
 Run
     python src/demo/run_demo.py --recipe src/data/recipes/demo1.json --step        # confirm each step
@@ -86,7 +87,6 @@ class Demo:
         self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 0.25, 0.5
         self._at_station = None                                     # where the arm last arrived (for path lookup)
         self.rail = None                                            # rail_remote.RailRemote / RailLocal
-        self._rail_job = None
 
     # ---- rail ------------------------------------------------------------------
     def rail_move(self, target, timeout=None):
@@ -98,30 +98,17 @@ class Demo:
         self.log(f"[demo] rail: {msg}")
         return ok
 
-    def _rail_begin(self, st):
-        self._rail_job = None
+    def _rail_to(self, st):
+        """The arm rides on the rail: rail to the station's sensor with the arm still."""
         need = getattr(st, "rail", None)
-        if need is None:
+        if need is None or (self.rail is not None and self.rail.pos == need):
             return True
         if self.rail is None:
-            self.log(f"[demo] {st.name} was taught with the rail at {need}; no rail connected — going anyway")
-            return True
-        job, msg = self.rail.start(need)
-        if job is None:
-            if msg.startswith("rail already at"):
-                return True
-            self.log(f"[demo] {st.name} needs the rail at {need}: {msg}")
+            self.log(f"[demo] {st.name} was taught with the rail at {need} — no rail connected; stopping")
             return False
-        self.log(f"[demo] {msg} for {st.name}")
-        self._rail_job = job
-        return True
-
-    def _rail_finish(self):
-        job, self._rail_job = self._rail_job, None
-        if job is None:
-            return True
-        ok, msg = self.rail.wait(job, idle=self.s.hold)
-        self.log(f"[demo] rail {'at ' + str(job['target']) if ok else 'FAILED: ' + msg}")
+        self.log(f"[demo] rail to {need} for {st.name} (arm holds)")
+        ok, msg = self.rail.goto(need, idle=self.s.hold)
+        self.log(f"[demo] rail {'at ' + need if ok else 'FAILED: ' + msg}")
         return ok
 
     def station(self, name, slot=None):
@@ -211,8 +198,6 @@ class Demo:
         when one exists; otherwise joint move to the pre-pose (behind + above), then align."""
         pre_back = self.pre_back if pre_back is None else pre_back
         pre_up = self.pre_up if pre_up is None else pre_up
-        if not self._rail_begin(st):
-            return False
         rec, reverse = stn.load_path_any(self._at_station, st.name, self.stations_dir) if self._at_station else (None, False)
         if rec is not None:
             if reverse:
@@ -221,25 +206,32 @@ class Demo:
             if skipped > 0:
                 self.log(f"[demo] starting the route at the point nearest the arm ({skipped:.1f} s skipped)")
             self._set_leveling(False)
-            if self.replay_smooth:
-                import path_smooth as psm  # noqa: WPS433
-                t_r, q_r, info = psm.smooth_path(rec["t"], rec["q"], self.s.fk, tol_m=self.replay_tol_m,
-                                                 qdot_max=self.replay_qdot, qddot_max=self.replay_qddot, dt=self.s.dt)
-                self.log(f"[demo] smoothed drive: {info['waypoints']} waypoints, {info['duration_s']:.1f} s, "
-                         f"max {info['max_dev_mm']:.0f} mm off the demonstration")
-                ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=self.log)
-            else:
-                ok, eff = self.s.follow_joint_path(rec["q"], rec["t"], speedup=self.replay_speed, log=self.log)
+            import rail_path  # noqa: WPS433
+
+            def follow_smooth(t, q):
+                if self.replay_smooth:
+                    import path_smooth as psm  # noqa: WPS433
+                    t_r, q_r, info = psm.smooth_path(t, q, self.s.fk, tol_m=self.replay_tol_m, qdot_max=self.replay_qdot,
+                                                     qddot_max=self.replay_qddot, dt=self.s.dt)
+                    self.log(f"[demo] smoothed drive: {info['waypoints']} waypoints, {info['duration_s']:.1f} s, "
+                             f"max {info['max_dev_mm']:.0f} mm off the demonstration")
+                    return self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=self.log)[0]
+                return self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=self.log)[0]
+
+            def follow_raw(t, q):                         # while the rail runs: as taught
+                return self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=self.log)[0]
+
+            ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=self.log)
             self.s.hold(0.4)
             self.log(f"[demo] replayed the recorded drive {self._at_station} → {st.name}" if ok
-                     else f"[demo] replay stopped: {self.s.last_reject}")
-            if not self._rail_finish() or not ok:
+                     else f"[demo] replay stopped: {msg}")
+            if not ok or not self._rail_to(st):
                 return False
             self._at_station = st.name
             ok = self.align(st, **kw) if self.detect is not None else True
             self._set_leveling(False)                 # hold the attitude through approach / grip / retreat
             return ok
-        if not self._rail_finish():
+        if not self._rail_to(st):
             return False
         if self.detect is None:
             self.log("[demo] no camera — return = goto")

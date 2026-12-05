@@ -153,7 +153,7 @@ python src/xl430_gripper.py scan --port /dev/ttyACM1     # 모터 찾기 (아두
 python src/xl430_gripper.py home                         # 전원 켠 뒤 1회 호밍 (텔레옵이 시작할 때 자동으로도 함)
 python src/xl430_gripper.py setcal --open-mm 60          # 캘리퍼로 잰 완전 열림 간격 → mm 명령·[ ] 조그 가능
 bash tools/start.sh --camera --view --xl430              # 텔레옵에 그리퍼 합치기 (--xl430 /dev/ttyACM1 로 포트 지정 가능)
-#  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %; 물체 폭 없이 닫을 때 기본 10 %)   [ / ] : 간격 -5 / +5 mm
+#  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %; 물체 폭 없이 닫을 때 기본 7 %)   [ / ] : 간격 -5 / +5 mm
 #  HUD: "gripper gap 31.2 mm  load +3%  GRASPED"
 
 **레일 (아두이노 Uno, 포토센서 3개)** — 아두이노 IDE 시리얼 모니터는 닫아 두세요(포트 독점).
@@ -174,10 +174,14 @@ python tools/rail.py                 # 대화형: 포트를 계속 잡아 두어
 # Jetson:  bash tools/start.sh ... --rail-listen 192.168.50.2:5811 [--rail-peer 192.168.50.1]   (peer 기본 = --vision-peer)
 #  x 다음 1 / 2 / 3 (3 s 안에) : 레일을 SW1(위 끝) / SW2 / SW3(아래 끝)로 — 팔은 그동안 계속 조작 가능.   X : 레일 정지
 #  t / h / j 로 저장하는 스테이션에 그 순간 레일 위치("rail": "SW2")가 같이 저장됨 (이동 중·센서 사이면 경고 후 없이 저장)
-#  숫자 키 / b 로 스테이션 복귀: 레일이 다른 센서에 있으면 레일부터 출발, 기록된 경로 재생은 동시에, 태그 정렬은 레일 도착 후
+#  팔이 레일 위에 있음: 경로 녹화 중(h/j 다음 ~ w/j) 누른 x 는 경로에 "그 지점"으로 기록됨.
+#   재생: 그 지점까지 팔 → 레일 출발 → 레일이 움직이던 동안의 팔 동작을 티칭 속도 그대로 → 레일 도착 대기 → 나머지.
+#   역방향 재생은 레일도 거꾸로(원래 센서로), 중간부터 시작하면 이미 지난 레일 이동은 팔이 움직이기 전에 먼저 끝냄.
+#   기록된 경로가 없는 복귀 / 녹화 밖에서 옮긴 레일: 레일을 먼저 스테이션 센서로(팔 정지) → 그다음 팔.
+#   녹화 중 레일 이동이 실패하거나 X 로 멈추면 그 경로는 재생 거부 → 다시 티칭. w 와 j 사이(녹화 안 됨)엔 레일을 옮기지 말 것.
 #  HUD: "rail SW2" / "rail → SW3 12s" / "RAIL DOWN: 이유".  q 로 끝내거나 링크가 끊기면 레일 정지(PC가 s 전송)
 # 레시피 스텝: {"rail": "sw2"} (도착까지 대기, timeout 75 s) / {"rail": "d,3"} (시간 이동, 위치는 '모름'이 됨)
-#             "return" 스텝은 스테이션에 저장된 레일 위치로 자동 이동.  run_demo.py 에도 --rail-listen / --rail-port
+#             "return" 스텝은 경로에 기록된 레일 이동을 그대로 재생(위와 같음).  run_demo.py 에도 --rail-listen / --rail-port
 ```
 위치를 모르면(전원 직후 센서 사이, 시간 이동·정지 후) `x2`는 거부 — `x1`(위 끝)이나 `x3`(아래 끝)부터. 레일 링크는 비전과 별도 포트(5811)라 한쪽이 죽어도 다른 쪽은 산다.
 python src/demo/run_demo.py --recipe ... --xl430          # 레시피의 gripper open/close 스텝도 XL430 으로

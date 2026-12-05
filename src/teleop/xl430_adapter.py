@@ -43,7 +43,7 @@ def find_openrb_port():
     return port
 
 
-CLOSE_PWM_PCT = 10.0          # g (no object width): squeeze output %. 1/5 of move (2.6 %) was too weak (2026-12-05)
+CLOSE_PWM_PCT = 7.0           # g (no object width): squeeze output %. 2.6 % too weak, 10 % too strong (2026-12-05)
 
 
 class XL430TeleopGripper:

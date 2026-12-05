@@ -152,12 +152,17 @@ def path_file(name_from, name_to, directory=STATIONS_DIR):
     return os.path.join(directory, f"path_{name_from}_to_{name_to}.json")
 
 
-def save_path(name_from, name_to, t, q, note="", directory=STATIONS_DIR):
-    """Recorded joint trajectory (times [s] from 0, joints [rad]) between two stations."""
+def save_path(name_from, name_to, t, q, note="", directory=STATIONS_DIR, rail0=None, rail_events=None):
+    """Recorded joint trajectory (times [s] from 0, joints [rad]) between two stations.
+    rail0 / rail_events: the rail at the start and its moves during the drive (see rail_path.py)."""
     os.makedirs(directory, exist_ok=True)
     d = dict(name_from=name_from, name_to=name_to, t=[float(x) for x in t],
              q=np.asarray(q, float).round(5).tolist(), note=note,
              saved_at=_dt.datetime.now().isoformat(timespec="seconds"))
+    if rail0 is not None or rail_events:
+        import rail_path  # noqa: WPS433
+        d["rail0"] = rail0
+        d["rail_events"] = rail_path.finalize(rail_events or [], len(d["q"]))
     p = path_file(name_from, name_to, directory)
     with open(p, "w", encoding="utf-8") as f:
         json.dump(d, f)
@@ -186,6 +191,9 @@ def load_path_any(name_from, name_to, directory=STATIONS_DIR):
     rec = dict(back)
     rec["q"] = np.asarray(back["q"], float)[::-1].copy()
     rec["t"] = (back["t"][-1] - np.asarray(back["t"], float))[::-1].copy()
+    if back.get("rail_events") or back.get("rail0") is not None:
+        import rail_path  # noqa: WPS433
+        rec["rail_events"], rec["rail0"] = rail_path.reverse(back.get("rail_events") or [], len(rec["q"]), back.get("rail0"))
     rec["note"] = f"reverse of {name_to} → {name_from}"
     return rec, True
 
@@ -205,6 +213,9 @@ def trim_path_to_start(rec, q_now, min_skip_rad=0.05):
     out = dict(rec)
     out["q"] = q[k:].copy()
     out["t"] = (np.asarray(rec["t"], float)[k:] - rec["t"][k]).copy()
+    if rec.get("rail_events") or rec.get("rail0") is not None:
+        import rail_path  # noqa: WPS433
+        out["rail_events"], out["rail0"] = rail_path.trim(rec.get("rail_events") or [], rec.get("rail0"), k)
     return out, float(rec["t"][k] - rec["t"][0])
 
 
