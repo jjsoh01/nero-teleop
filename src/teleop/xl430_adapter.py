@@ -43,6 +43,9 @@ def find_openrb_port():
     return port
 
 
+CLOSE_PWM_PCT = 10.0          # g (no object width): squeeze output %. 1/5 of move (2.6 %) was too weak (2026-12-05)
+
+
 class XL430TeleopGripper:
     mode = "xl430"
 
@@ -67,6 +70,10 @@ class XL430TeleopGripper:
         self.g.connect()
         self.g.setup()
         self.force_pct = force_pct
+        # g without an object width closes fully and keeps pushing at this output limit. It used to be the
+        # free-move output (move_pwm_pct) — far too hard (2026-12-05): now CLOSE_PWM_PCT unless --xl430-force.
+        self.close_pwm_pct = min(float(force_pct) if force_pct is not None else CLOSE_PWM_PCT, self.g.cfg.move_pwm_pct)
+        log(f"[gripper] g closes with output {self.close_pwm_pct:.1f}% (free move {self.g.cfg.move_pwm_pct:.1f}%)")
         self.object_mm = float(object_mm)
         self.is_open = True
         self.grasped = False
@@ -144,9 +151,11 @@ class XL430TeleopGripper:
             if object_mm > 0 and g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None:
                 self.grasped = g.grip(object_mm=object_mm, force_pct=force)
             else:
-                if force is not None:
-                    g.set_output_limit(force)
-                g.close(touch=False)
+                f = self.close_pwm_pct if force is None else float(force)
+                g._grip_load_threshold = min(g.cfg.grasp_load_pct, round(f * 0.6, 1))   # load never exceeds the output
+                g.close(touch=False, wait=False)          # sets move_pwm_pct and the goal …
+                g.set_output_limit(f)                     # … then the squeeze force is capped right away
+                g.wait_until_settled(timeout_s=8.0)       # a low output closes slower
                 self.grasped = g.is_grasped()
             self.log(f"[gripper] {'GRASPED' if self.grasped else 'closed (nothing held)'}")
         elif cmd == "jog":

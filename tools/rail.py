@@ -14,7 +14,10 @@ exactly like the Arduino serial monitor does, so the IDE monitor must be CLOSED.
 Protocol: /dev/ttyACM0 (Arduino Uno), 9600 baud, one command per line. Firmware help (`?`):
     ? / m / sw1~3 / u,sw2 / d,sw2 / u,10 / d,10 / s          (number = seconds)
 Opening the port resets the Uno (DTR) and it prints a banner for ~2 s; the CLI waits that out.
-Ctrl-C during a move sends `s` first.
+The first command after that reset is answered "Unknown" and does nothing, so the CLI sends one `s`
+first (primer). Give sensor moves a direction: u,sw1 / d,sw2 (bare sw2 leaves it to the firmware).
+Ctrl-C during a move sends `s` first. The teleop / recipe side lives in src/demo/rail_remote.py
+(tools/rail_pc.py relays it when the Uno is on the desktop PC).
 """
 from __future__ import annotations
 
@@ -47,6 +50,8 @@ class Rail:
         except serial.SerialException as e:
             raise SystemExit(f"{self.port}: {e} — Arduino IDE serial monitor still open?") from e
         self._wait_banner()
+        self.ser.write(b"s\n")          # primer: the first command after the reset is answered "Unknown"
+        self.read_lines(1.0)
 
     def _wait_banner(self, timeout=3.0):
         """The Uno resets when the port opens; swallow its banner (and show it once)."""
@@ -101,8 +106,12 @@ class Rail:
                     line = line.decode("utf-8", "replace").strip()
                     if line:
                         self.log(f"[rail] {line}")
-                        if "정지" in line and "상태" in line and time.monotonic() - t0 > 0.5:
+                        if "도착" in line or ("정지" in line and "상태" in line and time.monotonic() - t0 > 0.5):
                             return True
+            if cmd.split(",")[-1].startswith("sw"):
+                self.log(f"[rail] no arrival after {max_s:.0f} s → s")
+                self.stop()
+                return False
             return True
         except KeyboardInterrupt:
             self.log("[rail] Ctrl-C → s")
@@ -123,13 +132,13 @@ def build_cmd(args):
     if a[0] in ("stop", "s"):
         return "s", 0.8
     if a[0] in ("sw1", "sw2", "sw3"):
-        return a[0], 60.0
+        return a[0], 75.0
     if a[0] in ("u", "d", "up", "down"):
         if len(a) < 2:
             raise SystemExit("u/d needs a target: seconds (u 10) or a sensor (u sw2)")
         tgt = a[1]
         if tgt in ("sw1", "sw2", "sw3"):
-            return f"{a[0][0]},{tgt}", 60.0
+            return f"{a[0][0]},{tgt}", 75.0
         try:
             sec = float(tgt)
         except ValueError as e:

@@ -19,7 +19,7 @@ bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liq
 bash tools/start.sh --no-imu-loop                  # IMU 모니터만
 bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
 ~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
-~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision tests.test_vision_distributed   # 코드 바꾼 뒤 항상
+~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision tests.test_vision_distributed tests.test_rail_remote   # 코드 바꾼 뒤 항상
 # 분산(선택): PC  tools/vision_pc.py --jetson 192.168.50.2:5810 --view   /  Jetson  bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810
 ```
 픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
@@ -33,6 +33,8 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - `src/data/nero_setup.json` — 캘리브레이션(IMU 기준, 마운트, 카메라 외부파라미터, 마우스 매핑) + history. 손으로 고치지 말 것.
 - `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
 - `tools/rail.py` — 레일 CLI/대화형 (pyserial). 레일 처음 움직이는 테스트는 사용자가 옆에 있을 때.
+- 레일 연동(2026-12-05): `src/demo/rail_remote.py`(`UnoRail` 드라이버, Jetson `RailRemote`(`--rail-listen`, 포트 5811)/`RailLocal`(`--rail-port`), PC `RailRelay`) + `tools/rail_pc.py`(Uno가 데스크톱에 있을 때 중계). 키 `x`+1/2/3, `X` 정지, 레일과 팔 동시 동작 OK(사용자 결정), 스테이션 `rail` 필드 → 복귀 시 레일 먼저 출발·정렬은 도착 후. 펌웨어: 리셋 후 첫 명령 `Unknown`(→ 열자마자 `s` 프라이머), 센서 이동은 방향 필수(`u,swN`/`d,swN`), 상태 `위치: SWn|모름 | 정지 상태|이동 중`. 테스트 `tests/test_rail_remote.py`(가짜 Uno).
+- 그리퍼 `g`(물체 폭 없음) 출력은 `xl430_adapter.CLOSE_PWM_PCT` = 10 %(사용자 지정 2026-12-05; 예전엔 이동 출력 그대로라 너무 셌음).
 - `src/demo/plate_vision.py` — 투명 플레이트 림 검출(FastSAM 박스 프롬프트 + 림 평면 투영)로 픽 hover에서 XY/yaw 1회 보정. `--plate-model/--plate-pick-id/--plate-roi/--plate-rim-mm`, 키 `V`(원본 프레임 저장), `tools/plate_check.py`. `ultralytics`는 venv에 **아직 미설치**(torch 포함, 큼). 테스트 `tests/test_plate_vision.py`(unittest, 모델 불필요).
 - 분산 비전(2026-12-05): `src/demo/vision_remote.py`(Jetson: raw 획득·전송, `RemoteCameraWorker`, DepthGuard용 로컬 점군), `vision_node.py` + `tools/vision_pc.py`(PC: depth 정렬·태그·FastSAM), `vision_link.py`(프로토콜·numpy 정렬). PC가 credit 줄 때 최신 1프레임만, 결과는 Jetson 시각/ID 그대로 반환. 데이터 없음은 `vision_d405.NoView`(빈 dict + reason) — "태그 안 보임"과 구분, 정렬/서보 하강은 NoView면 멈춤. 캘리브레이션 정본은 Jetson. `requirements-jetson.txt`/`requirements-pc*.txt`, `tools/env_check.sh`(읽기 전용), `tools/udev/`.
 - `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.

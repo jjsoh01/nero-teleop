@@ -384,6 +384,9 @@ class SpaceMouseTeleop:
         self._last_hud = 0.0
         self._last_overlay = 0.0
         self._last_tags = {}
+        self.rail = None                          # rail_remote.RailRemote / RailLocal (--rail-listen / --rail-port)
+        self._rail_armed_t = 0.0                  # x pressed: the next 1/2/3 within 3 s moves the rail
+        self._rail_pending = None                 # rail move started by a station return, align waits for it
         self.s.on_resync = self._after_resync
         self._sync_target()
 
@@ -701,6 +704,8 @@ class SpaceMouseTeleop:
             parts.append("PUCK LOST (USB) — holding")
         if self.gripper is not None and hasattr(self.gripper, "status_line"):
             parts.append(self.gripper.status_line)
+        if self.rail is not None:
+            parts.append(self.rail.status_line())
         if self.level_frozen:
             parts.append("IMU HELD" if self.level_ctrl is not None else "ATTITUDE HOLD")
         if self.yaw_locked or (self.yaw_lock_on_hold and self.level_frozen):
@@ -752,7 +757,13 @@ class SpaceMouseTeleop:
                    "V": self.save_camera_frame, "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
                    "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
-                   "L": lambda: self.level_checkpoint("(key L)", force=True)}
+                   "L": lambda: self.level_checkpoint("(key L)", force=True),
+                   "x": self.rail_arm, "X": self.rail_stop}
+        if self._rail_armed_t and k != "x":
+            armed, self._rail_armed_t = time.monotonic() - self._rail_armed_t < 3.0, 0.0
+            if armed and k in "123":
+                self.rail_key(k)
+                return
         if k in actions:
             actions[k]()
         elif k in "0123456789":
@@ -785,6 +796,73 @@ class SpaceMouseTeleop:
             print(f"[teleop] {'HOLD' if self.hold else 'resume'}")
         elif k == "q":
             self.quit = True
+
+    # ---- rail -------------------------------------------------------------------
+    def rail_arm(self):
+        """x: the next key 1 / 2 / 3 (within 3 s) sends the rail to that photo sensor."""
+        if self.rail is None:
+            print("[teleop] no rail — start with --rail-listen HOST:PORT (Uno on the PC, tools/rail_pc.py) or --rail-port auto")
+            return
+        self._rail_armed_t = time.monotonic()
+        print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3 (down end) within 3 s;  X = stop")
+
+    def rail_key(self, k):
+        def done(job):
+            print(f"\n[teleop] rail {'OK' if job['ok'] else 'FAILED'}: {job['msg']}")
+        job, msg = self.rail.start(f"sw{k}", on_done=done)
+        print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, X = stop" if job else ""))
+
+    def rail_stop(self):
+        if self.rail is None:
+            return
+        self.rail.stop()
+        print("[teleop] rail STOP (s sent)")
+
+    def _rail_here(self, what):
+        """Rail sensor to store with a station (None = no rail, or not standing at a sensor)."""
+        if self.rail is None:
+            return None
+        why = ("is moving" if (self.rail.busy() or self.rail.moving) else
+               "is down: " + self.rail.health()[1] if not self.rail.health()[0] else
+               "is not at a sensor" if self.rail.pos is None else None)
+        if why:
+            print(f"[teleop] WARNING: rail {why} — {what} saved WITHOUT a rail position")
+            return None
+        return self.rail.pos
+
+    def _rail_begin(self, st):
+        """Station return: start the rail toward the station's sensor (the arm moves meanwhile).
+        → False = do not go (rail refused / busy)."""
+        self._rail_pending = None
+        need = getattr(st, "rail", None)
+        if need is None:
+            return True
+        if self.rail is None:
+            print(f"[teleop] {st.name} was taught with the rail at {need}; no rail connected (--rail-listen) — going anyway")
+            return True
+        if self.rail.busy():
+            print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or X to stop it")
+            return False
+        job, msg = self.rail.start(need)
+        if job is None:
+            if msg.startswith("rail already at"):
+                return True
+            print(f"[teleop] {st.name} needs the rail at {need}: {msg} — not going")
+            return False
+        print(f"[teleop] {msg} for {st.name} (the arm moves meanwhile; the alignment waits for the rail)")
+        self._rail_pending = job
+        return True
+
+    def _rail_finish(self):
+        """Wait (arm held) for the rail move started by _rail_begin. → ok."""
+        job, self._rail_pending = self._rail_pending, None
+        if job is None:
+            return True
+        if not job["done"].is_set():
+            print(f"[teleop] waiting for the rail ({self.rail.status_line()}) …")
+        ok, msg = self.rail.wait(job, idle=self.s.hold)
+        print(f"[teleop] rail {'at ' + str(job['target']) if ok else 'FAILED: ' + msg}")
+        return ok
 
     def resync(self):
         self._release_level("resync")
@@ -963,10 +1041,11 @@ class SpaceMouseTeleop:
             detections = [(k, self._tag_size_of(k), v.T_cam_tag, v.reproj_err_px) for k, v in sorted(tags.items())]
         st = stn.make_station(name, self.s.q_cmd, self.p, self.R, self.locked, detection,
                               note=f"taught via {self.source}", detections=detections)
+        st.rail = self._rail_here(f"station {name}")
         path = st.save()
         self.last_station = st
         n = int(name.split("_")[-1])
-        print(f"[teleop] station {name} saved ({'tags ' + ', '.join(str(d[0]) for d in detections) + ' (primary ' + str(detection[0]) + ')' if detection else 'NO tag'}): {path}"
+        print(f"[teleop] station {name} saved ({'rail ' + st.rail + ', ' if st.rail else ''}{'tags ' + ', '.join(str(d[0]) for d in detections) + ' (primary ' + str(detection[0]) + ')' if detection else 'NO tag'}): {path}"
               + (f"   [key {n} = go back to it]" if 1 <= n <= 9 else ""))
 
     def go_back_to_station(self, name=None):
@@ -991,11 +1070,18 @@ class SpaceMouseTeleop:
                 st = stn.Station.load(names[-1])
         if self.camera is not None and st.anchor is not None and not self._vision_ok(f"go back to {st.name} + align"):
             return
+        if not self._rail_begin(st):
+            return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
         if self.last_station is not None and self.last_station.name != st.name:
             r = self.replay_transit(st)
             if r is not None:
+                self._rail_pending = None             # (failed replay: the rail still finishes its own move)
                 return
+        if not self._rail_finish():
+            self._release_level("rail failed")
+            print(f"[teleop] {st.name}: rail did not reach {st.rail} — arm not moved")
+            return
         self.last_station = st
         tags_s = ", ".join(str(a.tag_id) for a in st.all_anchors) or "no tag"
         self._wizard_begin(f"GO BACK to {st.name} (tags {tags_s}; "
@@ -1142,6 +1228,7 @@ class SpaceMouseTeleop:
                 print(f"[plate] station not saved: {exc}")
                 return
             st.plate_reference = dict(self.plate_settings, center=center.tolist(), axis=axis.tolist())
+        st.rail = self._rail_here(name)
         path = st.save()
         self._finish_path_recording(st, p_grasp)
         self.last_station = st
@@ -1151,7 +1238,7 @@ class SpaceMouseTeleop:
         self.path_rec = dict(**{"from": name}, t=[], q=[])       # record the drive to the NEXT station
         dp = st.T_pre_grasp_np[:3, 3] * 1e3
         key = str(tid) if tid <= 9 else f"b (tag {tid} > 9: use 0 to list, b = newest)"
-        print(f"[teleop] {name} saved at the hover pose (tags {', '.join(str(d[0]) for d in detections)}, primary {tid} at "
+        print(f"[teleop] {name} saved at the hover pose ({'rail ' + st.rail + ', ' if st.rail else ''}tags {', '.join(str(d[0]) for d in detections)}, primary {tid} at "
               f"{np.linalg.norm(T_avg[:3, 3])*1e3:.0f} mm) with approach {np.round(dp, 1)} mm (tool frame) → {path}")
         if st.plate_reference is not None:
             print("[plate]   d will check the rim at hover before the taught descent")
@@ -1298,6 +1385,11 @@ class SpaceMouseTeleop:
             self._wizard_end()
             self._sync_target()
             print(f"[teleop] replay stopped: {self.s.last_reject}")
+            return False
+        if not self._rail_finish():
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] {st_to.name}: drive replayed but the rail did not reach {st_to.rail} — no align")
             return False
         self.last_station = st_to
         res = va.align(self.s, self.detect_tags, st_to, self.T_tool_cam, log=print) if self.camera is not None else None   # same align + tolerances as b / digit return; iterations shown
@@ -1664,6 +1756,8 @@ class SpaceMouseTeleop:
                 self.imu.close()
             if self.gripper is not None and hasattr(self.gripper, "close_driver"):
                 self.gripper.close_driver()
+            if self.rail is not None:
+                self.rail.close()                 # stops the rail if it is moving
             print(f"[teleop] stopped after {n} cycles, {self.s.n_ik_fail} IK rejections, "
                   f"{self.n_overrun} overruns (worst cycle start {self.late_max*1e3:.1f} ms late)")
             if self.camera is not None and hasattr(self.camera, "stats_line"):
@@ -1800,6 +1894,11 @@ def _parse():
     vg.add_argument("--vision-source", default="d405",
                     help="d405 (default) | synthetic (rendered tag, for dry runs) | COLOR.png[,DEPTH16.png]")
     vg.add_argument("--camera-fps", type=int, default=30, help="D405 frame rate (5/15/30 at 1280x720)")
+    rg = ap.add_argument_group("linear rail (Arduino Uno, photo sensors SW1..SW3; keys x1/x2/x3, X = stop)")
+    rg.add_argument("--rail-listen", metavar="HOST:PORT", default=None,
+                    help="the Uno is on the PC: tools/rail_pc.py --jetson HOST:PORT connects here (e.g. 192.168.50.2:5811)")
+    rg.add_argument("--rail-peer", metavar="IP", default=None, help="accept the rail PC only from this IP (default: --vision-peer)")
+    rg.add_argument("--rail-port", metavar="DEV", default=None, help="the Uno is plugged in HERE: auto | /dev/ttyACMx")
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true", help="replay the recorded drive as-is (sped up) instead of the smoothed version")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
@@ -1827,7 +1926,7 @@ def _parse():
                          "'auto' or a port like /dev/ttyACM1. Works in --dry-run too.")
     ap.add_argument("--xl430-id", type=int, default=1, help="Dynamixel ID (XM430-W350 as found: 1)")
     ap.add_argument("--xl430-baud", type=int, default=57600, help="bus baud rate (XM430-W350 as found: 57600)")
-    ap.add_argument("--xl430-force", type=float, default=None, help="grip output limit %% (default: GripperConfig.grip_pwm_pct)")
+    ap.add_argument("--xl430-force", type=float, default=None, help="g output limit %% = squeeze force (default 10; the startup line prints it)")
     ap.add_argument("--xl430-object-mm", type=float, default=0.0, help="object width for g (0 = close fully)")
     ap.add_argument("--xl430-no-home", action="store_true", help="do not home at start (jaws will not move until you home)")
     ap.add_argument("--xl430-stop-load", type=float, default=None,
@@ -2014,6 +2113,9 @@ def main():
                                 auto_up=(a.up is None and not setup.was_set("up")))
         tele.plate_detector, tele.plate_pick_id = plate_detector, a.plate_pick_id
         tele.plate_settings = dict(roi=a.plate_roi, rim_mm=a.plate_rim_mm, size_mm=a.plate_size_mm)
+        if a.rail_listen or a.rail_port:
+            import rail_remote  # noqa: WPS433
+            tele.rail = rail_remote.open_rail(a.rail_listen, a.rail_port, peer=a.rail_peer or a.vision_peer)
         if a.free:
             tele.locked = False
         tele.pre_back, tele.pre_up = a.pre_back, a.pre_up

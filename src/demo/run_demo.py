@@ -23,6 +23,11 @@ Recipe (src/data/recipes/<name>.json):
     ]}
 Optional per-step keys: speed (qdot rad/s or m/s), gain, tol_mm, tol_deg,
 max_iters, wait (s).
+Rail (--rail-listen HOST:PORT with tools/rail_pc.py on the PC, or --rail-port auto):
+    {"rail": "sw2"}            move the rail to photo sensor 2 and wait for it (timeout 75 s)
+    {"rail": "d,3"}            timed move (position becomes unknown)
+A "return" to a station taught with the rail at a sensor moves the rail there first
+(during the recorded drive; the alignment waits for it).
 
 Run
     python src/demo/run_demo.py --recipe src/data/recipes/demo1.json --step        # confirm each step
@@ -80,6 +85,44 @@ class Demo:
         self.replay_speed = 3.0                                     # recorded drive replay (path_<a>_to_<b>.json)
         self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 0.25, 0.5
         self._at_station = None                                     # where the arm last arrived (for path lookup)
+        self.rail = None                                            # rail_remote.RailRemote / RailLocal
+        self._rail_job = None
+
+    # ---- rail ------------------------------------------------------------------
+    def rail_move(self, target, timeout=None):
+        if self.rail is None:
+            self.log(f"[demo] rail step {target!r} but no rail (--rail-listen / --rail-port)")
+            return False
+        import rail_remote as rr  # noqa: WPS433
+        ok, msg = self.rail.goto(target, idle=self.s.hold, timeout=float(timeout or rr.MOVE_TIMEOUT_S))
+        self.log(f"[demo] rail: {msg}")
+        return ok
+
+    def _rail_begin(self, st):
+        self._rail_job = None
+        need = getattr(st, "rail", None)
+        if need is None:
+            return True
+        if self.rail is None:
+            self.log(f"[demo] {st.name} was taught with the rail at {need}; no rail connected — going anyway")
+            return True
+        job, msg = self.rail.start(need)
+        if job is None:
+            if msg.startswith("rail already at"):
+                return True
+            self.log(f"[demo] {st.name} needs the rail at {need}: {msg}")
+            return False
+        self.log(f"[demo] {msg} for {st.name}")
+        self._rail_job = job
+        return True
+
+    def _rail_finish(self):
+        job, self._rail_job = self._rail_job, None
+        if job is None:
+            return True
+        ok, msg = self.rail.wait(job, idle=self.s.hold)
+        self.log(f"[demo] rail {'at ' + str(job['target']) if ok else 'FAILED: ' + msg}")
+        return ok
 
     def station(self, name, slot=None):
         if name in self.grids:
@@ -168,6 +211,8 @@ class Demo:
         when one exists; otherwise joint move to the pre-pose (behind + above), then align."""
         pre_back = self.pre_back if pre_back is None else pre_back
         pre_up = self.pre_up if pre_up is None else pre_up
+        if not self._rail_begin(st):
+            return False
         rec, reverse = stn.load_path_any(self._at_station, st.name, self.stations_dir) if self._at_station else (None, False)
         if rec is not None:
             if reverse:
@@ -188,12 +233,14 @@ class Demo:
             self.s.hold(0.4)
             self.log(f"[demo] replayed the recorded drive {self._at_station} → {st.name}" if ok
                      else f"[demo] replay stopped: {self.s.last_reject}")
-            if not ok:
+            if not self._rail_finish() or not ok:
                 return False
             self._at_station = st.name
             ok = self.align(st, **kw) if self.detect is not None else True
             self._set_leveling(False)                 # hold the attitude through approach / grip / retreat
             return ok
+        if not self._rail_finish():
+            return False
         if self.detect is None:
             self.log("[demo] no camera — return = goto")
             self._at_station = st.name
@@ -268,7 +315,7 @@ class Demo:
     def run(self, steps):
         t_start = time.perf_counter()
         for i, step in enumerate(steps, 1):
-            kind = next(k for k in ("grid", "goto", "return", "align", "approach", "retreat", "gripper", "wait") if k in step)
+            kind = next(k for k in ("grid", "goto", "return", "align", "approach", "retreat", "gripper", "rail", "wait") if k in step)
             desc = f"{i}/{len(steps)} {kind} {step[kind]}" + (f" slot {step['slot']}" if "slot" in step else "")
             if not self.confirm(f"[demo] next: {desc}"):
                 self.log("[demo] stopped by user")
@@ -291,6 +338,8 @@ class Demo:
                 ok = self.retreat(self.station(step["retreat"], slot), step.get("speed", 0.05))
             elif kind == "gripper":
                 ok = self.grip(step["gripper"], step.get("wait", 1.0))
+            elif kind == "rail":
+                ok = self.rail_move(step["rail"], step.get("timeout"))
             else:
                 self.s.hold(float(step["wait"]))
                 ok = True
@@ -393,6 +442,9 @@ def main():
     ap.add_argument("--vision-timeout", type=float, default=1.5)
     ap.add_argument("--vision-plate-timeout", type=float, default=10.0)
     ap.add_argument("--vision-source", default="d405")
+    ap.add_argument("--rail-listen", metavar="HOST:PORT", default=None, help="rail Uno on the PC (tools/rail_pc.py connects here)")
+    ap.add_argument("--rail-peer", metavar="IP", default=None, help="default: --vision-peer")
+    ap.add_argument("--rail-port", metavar="DEV", default=None, help="rail Uno plugged in here: auto | /dev/ttyACMx")
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0)
@@ -502,6 +554,16 @@ def main():
     demo = Demo(streamer, detect, T_tool_cam, gripper, level_ctrl, imu, confirm,
                 imu_mode=("checkpoint" if a.imu_checkpoint else "continuous"))
     demo.plate_detector, demo.plate_camera = plate_detector, cam
+    if (a.rail_listen or a.rail_port) and not a.dry_run:
+        import rail_remote  # noqa: WPS433
+        demo.rail = rail_remote.open_rail(a.rail_listen, a.rail_port, peer=a.rail_peer or a.vision_peer)
+        if any("rail" in s for s in steps) or a.rail_listen:
+            t_wait = time.monotonic() + 30.0
+            while not demo.rail.health()[0] and time.monotonic() < t_wait:
+                time.sleep(0.2)
+            if not demo.rail.health()[0]:
+                demo.rail.close()
+                raise SystemExit(f"[demo] rail: {demo.rail.health()[1]}")
     demo.pre_back, demo.pre_up = a.pre_back, a.pre_up
     demo.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
     demo.replay_speed, demo._at_station = a.replay_speed, a.start_at
@@ -516,6 +578,8 @@ def main():
         demo.run(steps)
     finally:
         streamer.ramp_down()
+        if demo.rail is not None:
+            demo.rail.close()                         # stops the rail if it is still moving
         print(f"[demo] report: {demo.save_report()}")
         if cam is not None and hasattr(cam, "stats_line"):
             print(f"[demo] {cam.stats_line()}")

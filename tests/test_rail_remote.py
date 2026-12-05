@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Rail: firmware parsing, move planning, the Uno driver against a simulated "레일 지휘 v4",
+and the Jetson ⇄ PC relay over localhost. No hardware.
+
+    ~/venv/bin/python -m unittest tests.test_rail_remote
+"""
+from __future__ import annotations
+
+import os
+import socket
+import sys
+import threading
+import time
+import unittest
+
+_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+sys.path.insert(0, os.path.join(_SRC, "demo"))
+
+import rail_remote as rr  # noqa: E402
+
+
+class FakeUno:
+    """Serial stand-in that behaves like the measured firmware (2026-12-05):
+    banner + status on open, the first relayed command after a reset answered 'Unknown' (no motion),
+    `?` status lines, 'SWn 도착. 정지.' on arrival. Position x: SW1 = 0, SW2 = 1, SW3 = 2."""
+
+    port = "fake-uno"
+
+    def __init__(self, x=0.0, speed=2.0, stuck=False):
+        self.x, self.speed, self.stuck = x, speed, stuck
+        self.dir, self.target, self.t_end = 0, None, None
+        self.t = time.monotonic()
+        self.fresh = True                     # Mega has not understood anything yet
+        self.out = bytearray()
+        self.lock = threading.Lock()
+        self.written = []
+        self.closed = False
+        self._emit("레일 지휘 v4 (포토센서).  ? / m / sw1~3 / u,sw2 / d,sw2 / u,10 / d,10 / s")
+        self._emit(self._status())
+
+    # -- simulation ---------------------------------------------------------------
+    def _emit(self, line):
+        self.out += (line + "\r\n").encode("utf-8")
+
+    def _sensor(self):
+        for i in range(3):
+            if abs(self.x - i) < 0.03:
+                return f"SW{i + 1}"
+        return None
+
+    def _status(self):
+        s = self._sensor()
+        flags = "  ".join(f"SW{i + 1}(D{i + 2}):{'가려짐' if s == f'SW{i + 1}' else '안가려짐'}" for i in range(3))
+        state = "정지 상태" if self.dir == 0 else f"이동 중 {'d(CW)' if self.dir > 0 else 'u(CCW)'} -> {self.target or 'time'}"
+        return f"{flags}  | u끝=SW1 d끝=SW3 | 위치: {s or '모름'} | {state}"
+
+    def _advance(self):
+        now = time.monotonic()
+        dt, self.t = now - self.t, now
+        if self.dir == 0 or self.stuck:
+            return
+        x0 = self.x
+        self.x = min(2.0, max(0.0, self.x + self.dir * self.speed * dt))
+        if self.target is not None:
+            k = int(self.target[2]) - 1
+            if (x0 - k) * (self.x - k) <= 0 or abs(self.x - k) < 0.03:
+                self.x, self.dir = float(k), 0
+                self._emit("-> 메가: s")
+                self._emit(f"{self.target} 도착. 정지.")
+        elif self.t_end is not None and now >= self.t_end:
+            self.dir = 0
+            self._emit("시간 지정 이동 끝.")
+
+    def _command(self, cmd):
+        if cmd == "?":
+            self._emit(self._status())
+            return
+        if cmd == "s":
+            self._emit("-> 메가: s")
+            self._emit("정지.")
+            self.dir, self.target = 0, None
+            if self.fresh:
+                self.fresh = False
+                self._emit("Unknown. u,<sec> / d,<sec> / s")
+            return
+        d, _, arg = cmd.partition(",")
+        if d not in ("u", "d"):
+            self._emit("Unknown command")
+            return
+        sgn = 1 if d == "d" else -1
+        if arg.startswith("sw"):
+            if (sgn < 0 and self._sensor() == "SW1") or (sgn > 0 and self._sensor() == "SW3"):
+                self._emit(f"이미 {d}쪽 끝({self._sensor()})에 있음. {d} 방향으로 더 못 감.")
+                return
+            self._emit(f"-> 메가: {d},60")
+            self._emit(f"{d} 방향으로 {arg.upper()}까지 이동")
+            if self.fresh:
+                self.fresh = False
+                self._emit("Unknown. u,<sec> / d,<sec> / s")
+                return
+            self._emit(f"{'CW' if sgn > 0 else 'CCW'} 60 sec")
+            self.dir, self.target, self.t_end = sgn, arg.upper(), None
+        else:
+            self._emit(f"-> 메가: {cmd}")
+            if self.fresh:
+                self.fresh = False
+                self._emit("Unknown. u,<sec> / d,<sec> / s")
+                return
+            self._emit(f"{'CW' if sgn > 0 else 'CCW'} {arg} sec")
+            self.dir, self.target, self.t_end = sgn, None, time.monotonic() + float(arg)
+
+    # -- pyserial surface -----------------------------------------------------------
+    def write(self, data):
+        with self.lock:
+            self._advance()
+            for line in data.decode("utf-8").splitlines():
+                if line.strip():
+                    self.written.append(line.strip())
+                    self._command(line.strip())
+
+    def read(self, n):
+        t_end = time.monotonic() + 0.05
+        while True:
+            with self.lock:
+                self._advance()
+                if self.out:
+                    chunk = bytes(self.out[:n])
+                    del self.out[:n]
+                    return chunk
+            if self.closed or time.monotonic() > t_end:
+                return b""
+            time.sleep(0.01)
+
+    def close(self):
+        self.closed = True
+
+
+def quiet(*_a, **_k):
+    pass
+
+
+class ParseTest(unittest.TestCase):
+    def test_status(self):
+        self.assertEqual(rr.parse_status("SW1(D2):가려짐 … | u끝=SW1 d끝=SW3 | 위치: SW1 | 정지 상태"), ("SW1", False))
+        self.assertEqual(rr.parse_status("… | 위치: 모름 | 이동 중 d(CW) -> SW2"), (None, True))
+        self.assertIsNone(rr.parse_status("CW 60 sec"))
+
+    def test_plan(self):
+        self.assertEqual(rr.plan_move("sw2", "SW1"), ("d,sw2", "SW2", None))
+        self.assertEqual(rr.plan_move("1", "SW3"), ("u,sw1", "SW1", None))
+        self.assertEqual(rr.plan_move("sw2", "SW2"), (None, "SW2", None))
+        self.assertEqual(rr.plan_move("sw3", None), ("d,sw3", "SW3", None))
+        self.assertEqual(rr.plan_move("sw1", None), ("u,sw1", "SW1", None))
+        cmd, tgt, err = rr.plan_move("sw2", None)
+        self.assertIsNone(cmd)
+        self.assertIn("unknown", err)
+        self.assertEqual(rr.plan_move("D,3", "SW1"), ("d,3", None, None))
+        with self.assertRaises(ValueError):
+            rr.plan_move("sw4", "SW1")
+
+
+class UnoDriverTest(unittest.TestCase):
+    def make(self, **kw):
+        fake = FakeUno(**kw)
+        return fake, rr.UnoRail(ser=fake, log=quiet, banner_s=1.0, prime_s=0.3)
+
+    def test_primer_then_move(self):
+        fake, uno = self.make()
+        try:
+            self.assertEqual(fake.written[0], "s")            # primer swallowed the 'Unknown'
+            self.assertFalse(fake.fresh)
+            self.assertEqual(uno.pos, "SW1")
+            ok, msg = uno.move("d,sw2", "SW2", timeout=5, poll_s=0.2)
+            self.assertTrue(ok, msg)
+            self.assertEqual(uno.pos, "SW2")
+            ok, msg = uno.move("u,sw1", "SW1", timeout=5, poll_s=0.2)
+            self.assertTrue(ok, msg)
+            self.assertAlmostEqual(fake.x, 0.0)
+        finally:
+            uno.close()
+
+    def test_unknown_is_resent_once(self):
+        fake, uno = self.make()
+        try:
+            fake.fresh = True                                  # as after an unseen reset
+            ok, msg = uno.move("d,sw2", "SW2", timeout=6, poll_s=0.2)
+            self.assertTrue(ok, msg)
+            self.assertEqual(fake.written.count("d,sw2"), 2)
+        finally:
+            uno.close()
+
+    def test_stuck_rail_times_out_and_stops(self):
+        fake, uno = self.make(stuck=True)
+        try:
+            ok, msg = uno.move("d,sw2", "SW2", timeout=1.0, poll_s=0.2)
+            self.assertFalse(ok)
+            self.assertIn("s", fake.written[-3:])
+        finally:
+            uno.close()
+
+    def test_timed_move(self):
+        fake, uno = self.make()
+        try:
+            ok, msg = uno.move("d,0.2", None, timeout=4, poll_s=0.2)
+            self.assertTrue(ok, msg)
+            self.assertIsNone(uno.pos)                        # between sensors now
+            self.assertGreater(fake.x, 0.1)
+        finally:
+            uno.close()
+
+    def test_local_client(self):
+        fake = FakeUno()
+        rail = rr.RailLocal(ser=fake, log=quiet, banner_s=1.0, prime_s=0.3)
+        try:
+            ok, msg = rail.goto("sw3", timeout=6)
+            self.assertTrue(ok, msg)
+            self.assertEqual(rail.pos, "SW3")
+            ok, msg = rail.goto("sw3")
+            self.assertTrue(ok)                               # already there: nothing sent
+            self.assertIn("already", msg)
+        finally:
+            rail.close()
+
+
+class RelayTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeUno()
+        self.uno = rr.UnoRail(ser=self.fake, log=quiet, banner_s=1.0, prime_s=0.3)
+        self.jetson = rr.RailRemote(("127.0.0.1", 0), log=quiet, link_timeout=1.5)
+        host, port = self.jetson.listen
+        self.relay = rr.RailRelay(f"{host}:{port}", self.uno, log=quiet, state_s=0.2, link_timeout=1.5)
+        self.th = threading.Thread(target=self.relay.run, daemon=True)
+        self.th.start()
+        t_end = time.monotonic() + 3
+        while not self.jetson.health()[0] and time.monotonic() < t_end:
+            time.sleep(0.05)
+
+    def tearDown(self):
+        self.relay.stop_ev.set()
+        self.jetson.close()
+        self.uno.close()
+
+    def test_move_over_the_link(self):
+        self.assertTrue(self.jetson.health()[0], self.jetson.health()[1])
+        self.assertEqual(self.jetson.pos, "SW1")
+        done = []
+        job, msg = self.jetson.start("sw2", on_done=done.append)
+        self.assertIsNotNone(job, msg)
+        self.assertTrue(self.jetson.busy())
+        self.assertIn("→", self.jetson.status_line())
+        ok, msg = self.jetson.wait(job)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.jetson.pos, "SW2")
+        self.assertEqual(len(done), 1)
+        self.assertIn("d,sw2", self.fake.written)
+
+    def test_busy_and_unknown_position(self):
+        job, _ = self.jetson.start("sw3")
+        self.assertIsNotNone(job)
+        job2, msg = self.jetson.start("sw1")
+        self.assertIsNone(job2)
+        self.assertIn("busy", msg)
+        time.sleep(0.3)                                       # off SW1, between sensors
+        self.jetson.stop()
+        self.assertFalse(job["ok"])
+        time.sleep(0.6)                                       # PC state report: between sensors
+        self.assertIsNone(self.jetson.pos)
+        job3, msg = self.jetson.start("sw2")
+        self.assertIsNone(job3)
+        self.assertIn("unknown", msg)
+
+    def test_stop_right_after_start_wins(self):
+        job, _ = self.jetson.start("sw3")
+        self.jetson.stop()                                    # may reach the PC before its move thread runs
+        time.sleep(1.5)
+        self.assertEqual(self.fake.dir, 0)
+        self.assertLess(self.fake.x, 1.0, "the rail must not run on to SW3 after X")
+
+    def test_link_loss_stops_the_rail(self):
+        self.fake.speed = 0.2                                 # slow: still moving when the link dies
+        job, _ = self.jetson.start("sw3")
+        time.sleep(0.5)
+        self.assertNotEqual(self.fake.dir, 0)
+        conn = self.jetson._conn
+        conn.shutdown(socket.SHUT_RDWR)                       # cable pulled (both ends see it)
+        t_end = time.monotonic() + 3
+        while self.fake.dir != 0 and time.monotonic() < t_end:
+            time.sleep(0.05)
+        self.assertEqual(self.fake.dir, 0, "PC must stop the rail when the Jetson link drops")
+        self.assertTrue(job["done"].is_set())
+        self.assertFalse(job["ok"])
+        self.assertFalse(self.jetson.health()[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

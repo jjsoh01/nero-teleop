@@ -153,7 +153,7 @@ python src/xl430_gripper.py scan --port /dev/ttyACM1     # 모터 찾기 (아두
 python src/xl430_gripper.py home                         # 전원 켠 뒤 1회 호밍 (텔레옵이 시작할 때 자동으로도 함)
 python src/xl430_gripper.py setcal --open-mm 60          # 캘리퍼로 잰 완전 열림 간격 → mm 명령·[ ] 조그 가능
 bash tools/start.sh --camera --view --xl430              # 텔레옵에 그리퍼 합치기 (--xl430 /dev/ttyACM1 로 포트 지정 가능)
-#  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %)   [ / ] : 간격 -5 / +5 mm
+#  g : 열기 ↔ 파지(--xl430-object-mm 로 물체 폭, --xl430-force 로 출력 %; 물체 폭 없이 닫을 때 기본 10 %)   [ / ] : 간격 -5 / +5 mm
 #  HUD: "gripper gap 31.2 mm  load +3%  GRASPED"
 
 **레일 (아두이노 Uno, 포토센서 3개)** — 아두이노 IDE 시리얼 모니터는 닫아 두세요(포트 독점).
@@ -165,7 +165,21 @@ python tools/rail.py u sw2           # 센서 2 까지 위로 (d sw2 = 아래로
 python tools/rail.py stop            # 정지
 python tools/rail.py                 # 대화형: 포트를 계속 잡아 두어 명령마다 Uno 가 리셋되지 않음
 ```
-포트는 `/dev/serial/by-id/usb-Arduino*`(보통 `/dev/ttyACM0`), 9600 baud, 줄 단위 명령. 포트를 열면 Uno 가 리셋되어 2 초쯤 배너를 찍습니다.
+포트는 `/dev/serial/by-id/usb-Arduino*`(데스크톱은 보통 `/dev/ttyACM0`, Jetson에선 그리퍼가 ACM0이라 `ttyACM1`), 9600 baud, 줄 단위 명령. 포트를 열면 Uno 가 리셋되어 2 초쯤 배너를 찍습니다.
+리셋 직후 **첫 이동 명령은 `Unknown. u,<sec> / d,<sec> / s`로 거부되고 레일이 안 움직입니다**(시리얼 모니터에서도 같음) — 그래서 프로그램은 포트를 열면 `s`를 먼저 한 번 보냅니다. 센서 이동은 방향을 붙여서(`u,sw1`, `d,sw2`). SW1→SW2 약 35 s, 펌웨어 자체 상한 60 s.
+
+**텔레옵·레시피에서 레일** — Uno가 데스크톱에 꽂혀 있으면 데스크톱에서 중계, Jetson에 꽂혀 있으면 `--rail-port auto`:
+```bash
+# 데스크톱 (시리얼 모니터 닫고):  ~/venv/bin/python tools/rail_pc.py --jetson 192.168.50.2:5811
+# Jetson:  bash tools/start.sh ... --rail-listen 192.168.50.2:5811 [--rail-peer 192.168.50.1]   (peer 기본 = --vision-peer)
+#  x 다음 1 / 2 / 3 (3 s 안에) : 레일을 SW1(위 끝) / SW2 / SW3(아래 끝)로 — 팔은 그동안 계속 조작 가능.   X : 레일 정지
+#  t / h / j 로 저장하는 스테이션에 그 순간 레일 위치("rail": "SW2")가 같이 저장됨 (이동 중·센서 사이면 경고 후 없이 저장)
+#  숫자 키 / b 로 스테이션 복귀: 레일이 다른 센서에 있으면 레일부터 출발, 기록된 경로 재생은 동시에, 태그 정렬은 레일 도착 후
+#  HUD: "rail SW2" / "rail → SW3 12s" / "RAIL DOWN: 이유".  q 로 끝내거나 링크가 끊기면 레일 정지(PC가 s 전송)
+# 레시피 스텝: {"rail": "sw2"} (도착까지 대기, timeout 75 s) / {"rail": "d,3"} (시간 이동, 위치는 '모름'이 됨)
+#             "return" 스텝은 스테이션에 저장된 레일 위치로 자동 이동.  run_demo.py 에도 --rail-listen / --rail-port
+```
+위치를 모르면(전원 직후 센서 사이, 시간 이동·정지 후) `x2`는 거부 — `x1`(위 끝)이나 `x3`(아래 끝)부터. 레일 링크는 비전과 별도 포트(5811)라 한쪽이 죽어도 다른 쪽은 산다.
 python src/demo/run_demo.py --recipe ... --xl430          # 레시피의 gripper open/close 스텝도 XL430 으로
 ```
 그리퍼 명령은 별도 스레드에서 돌아 팔 스트리밍(100 Hz)을 막지 않습니다. 캘리브레이션 파일은 `src/gripper_cal.json`.
@@ -445,6 +459,7 @@ cd ~/nero-teleop
 bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810 --vision-peer 192.168.50.1
 # 플레이트 티칭: --plate-pick-id <ID> --plate-roi X Y W H --plate-rim-mm <mm>  (--plate-model은 PC 쪽에만)
 # 레시피:  ~/venv/bin/python src/demo/run_demo.py --recipe ... --camera --xl430 --vision-listen 192.168.50.2:5810
+# 레일(Uno가 데스크톱에): 둘 다 뒤에 --rail-listen 192.168.50.2:5811, 데스크톱에서 tools/rail_pc.py --jetson 192.168.50.2:5811
 ```
 `--view`는 Jetson에선 무시되고 창은 PC에 뜬다(teleop 오버레이 문구도 PC 창에 표시). HUD에 `vision 15/30 fps 40 ms`(결과/획득 fps, 획득→결과 평균) 또는 `VISION DOWN: 이유`가 나온다. `--vision-listen`은 직결 IP에만 바인딩하고 `--vision-peer`로 PC IP만 받는다(이 결과가 팔을 움직이므로). Jetson에 ufw를 켰다면 `sudo ufw allow from 192.168.50.1 to any port 5810 proto tcp`.
 
