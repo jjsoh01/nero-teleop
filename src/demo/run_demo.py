@@ -385,6 +385,14 @@ def main():
     ap.add_argument("--pre-up", type=float, default=0.0, help="'return' step: pre-pose this far above the station [m]")
     ap.add_argument("--transit-mm", type=float, default=0.0, help="'return' step: fly over the top this high [mm]; 0 = joint move")
     ap.add_argument("--no-depth-guard", action="store_true")
+    ap.add_argument("--vision-listen", metavar="HOST:PORT", default=None,
+                    help="with --camera: distributed mode, tools/vision_pc.py on the PC detects (see the teleop's --help)")
+    ap.add_argument("--vision-peer", metavar="IP", default=None)
+    ap.add_argument("--vision-fps", type=float, default=15.0)
+    ap.add_argument("--vision-color", choices=["raw", "jpeg"], default="raw")
+    ap.add_argument("--vision-timeout", type=float, default=1.5)
+    ap.add_argument("--vision-plate-timeout", type=float, default=10.0)
+    ap.add_argument("--vision-source", default="d405")
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0)
@@ -402,6 +410,10 @@ def main():
     ap.add_argument("--tcp-rpy", type=float, nargs=3, default=None)
     a = ap.parse_args()
     plate_detector = None
+    if a.vision_listen and (not a.camera or a.dry_run):
+        ap.error("--vision-listen requires a real --camera (no --dry-run)")
+    if a.vision_listen and a.plate_model:
+        ap.error("distributed mode: give --plate-model to tools/vision_pc.py on the PC")
     if a.plate_model:
         if not a.camera or a.dry_run:
             ap.error("--plate-model requires a real --camera")
@@ -449,7 +461,20 @@ def main():
             robot = UdpRobot(port=a.sim_port)
         else:
             robot = smt.connect_real(a.can, a.fw, 100, a.stream, a.arm)
-        if a.camera:
+        if a.camera and a.vision_listen:
+            import vision_remote as vr  # noqa: WPS433
+            cam, _ = vr.open_remote_camera(a.vision_listen, tag_size_map, source=a.vision_source, peer=a.vision_peer,
+                                           fps=a.vision_fps, color_enc=a.vision_color, timeout=a.vision_timeout,
+                                           plate_timeout=a.vision_plate_timeout)
+            detect = cam.detect
+            plate_detector = vr.RemotePlate()
+            t_wait = time.monotonic() + 30.0
+            while not cam.health()[0] and time.monotonic() < t_wait:   # the recipe needs the PC from step 1
+                time.sleep(0.2)
+            if not cam.health()[0]:
+                cam.close()
+                raise SystemExit(f"[demo] vision PC: {cam.health()[1]}")
+        elif a.camera:
             import vision_d405 as vd  # noqa: WPS433
             d405 = vd.D405Camera()
             det = vd.TagDetector(d405.intrinsics(), tag_size_map)
@@ -492,6 +517,10 @@ def main():
     finally:
         streamer.ramp_down()
         print(f"[demo] report: {demo.save_report()}")
+        if cam is not None and hasattr(cam, "stats_line"):
+            print(f"[demo] {cam.stats_line()}")
+        if cam is not None and hasattr(cam, "close"):
+            cam.close()
 
 
 if __name__ == "__main__":

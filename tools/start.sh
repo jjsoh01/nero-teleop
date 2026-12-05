@@ -10,6 +10,11 @@ cd "$(dirname "$0")/.."
 CAN=${CAN:-can0}
 BITRATE=${BITRATE:-1000000}
 PY=${PY:-$HOME/venv/bin/python}
+#   distributed vision (Jetson):  bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810
+#   other CAN name:               CAN=can1 bash tools/start.sh ...   (bash tools/env_check.sh lists them)
+
+[ -x "$PY" ] || { echo "[start] $PY not found — create the venv first (README: 분산 실행 / Jetson)"; exit 1; }
+command -v candump >/dev/null || { echo "[start] candump missing: sudo apt install can-utils"; exit 1; }
 
 if ! ip link show "$CAN" >/dev/null 2>&1; then
   echo "[start] $CAN not present — CAN adapter plugged in? (lsusb: Geschwister Schneider / gs_usb)"; exit 1

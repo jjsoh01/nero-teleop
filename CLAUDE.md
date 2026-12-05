@@ -19,7 +19,8 @@ bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liq
 bash tools/start.sh --no-imu-loop                  # IMU 모니터만
 bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
 ~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
-~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision   # 코드 바꾼 뒤 항상
+~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision tests.test_vision_distributed   # 코드 바꾼 뒤 항상
+# 분산(선택): PC  tools/vision_pc.py --jetson 192.168.50.2:5810 --view   /  Jetson  bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810
 ```
 픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
 티칭: `h`(픽 hover 저장+녹화) → 이동 → `w`(중간점) → 이동 → `j`(플레이스) → 되돌아가 `w`.
@@ -33,12 +34,13 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
 - `tools/rail.py` — 레일 CLI/대화형 (pyserial). 레일 처음 움직이는 테스트는 사용자가 옆에 있을 때.
 - `src/demo/plate_vision.py` — 투명 플레이트 림 검출(FastSAM 박스 프롬프트 + 림 평면 투영)로 픽 hover에서 XY/yaw 1회 보정. `--plate-model/--plate-pick-id/--plate-roi/--plate-rim-mm`, 키 `V`(원본 프레임 저장), `tools/plate_check.py`. `ultralytics`는 venv에 **아직 미설치**(torch 포함, 큼). 테스트 `tests/test_plate_vision.py`(unittest, 모델 불필요).
+- 분산 비전(2026-12-05): `src/demo/vision_remote.py`(Jetson: raw 획득·전송, `RemoteCameraWorker`, DepthGuard용 로컬 점군), `vision_node.py` + `tools/vision_pc.py`(PC: depth 정렬·태그·FastSAM), `vision_link.py`(프로토콜·numpy 정렬). PC가 credit 줄 때 최신 1프레임만, 결과는 Jetson 시각/ID 그대로 반환. 데이터 없음은 `vision_d405.NoView`(빈 dict + reason) — "태그 안 보임"과 구분, 정렬/서보 하강은 NoView면 멈춤. 캘리브레이션 정본은 Jetson. `requirements-jetson.txt`/`requirements-pc*.txt`, `tools/env_check.sh`(읽기 전용), `tools/udev/`.
 - `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.
 
 ## 설계 원칙 (사용자 결정, 되돌리지 말 것)
 - IMU 실시간 루프는 기본 ON. 단 스테이션 복귀·태그 정렬·`d`·`g`·`u` 구간은 HELD (카메라 보정만), `u` 후 또는 hover에서 4 cm 벗어나면 자동 resume.
 - 모델 기반 관절 보정(sag/backlash 피드포워드)은 **금지** — 2026-12-01에 시도 후 제거함. 수평이 안 맞으면 체크포인트(`TeleopConfig.imu_cp_*`)나 루프 이득을 조정.
-- 토크 기반 충돌 감지 없음(cutoff 무용). 시작 시 IMU 재캘리브레이션 없음 — `i`로 저장한 기준을 그대로 씀.
+- 토크 기반 충돌 감지 없음(cutoff 무용). DepthGuard는 depth가 없거나 0.5 s 넘게 오래되면 transit을 멈춤(조용히 건너뛰지 않음). 시작 시 IMU 재캘리브레이션 없음 — `i`로 저장한 기준을 그대로 씀.
 - 스테이션 복귀는 가르친 hover로 바로 가서 정렬 (`--pre-back/--pre-up` 기본 0). 플레이스→픽도 저장 경로를 역순 재생, 가장 가까운 경로점부터 시작.
 - 속도: `h`/`j` hover 상승, `d` 하강, `u` 상승 모두 10 mm/s. 퍽 선가속도 한계 0.8 m/s²(`--liquid`도 동일), 퍽을 놓으면 명령 속도가 즉시 0(감속 slew 없음). 레벨링 0.4 rad/s, IMU 보정 1.5°/s. 바꿀 땐 사용자 요청만.
 - 관절 영점이 틀어지면 FK/IMU/카메라가 서로 어긋남 → 코드 의심 전에 AgileX 웹 UI로 영점 확인(2026-12-01 j4/j5 사례).

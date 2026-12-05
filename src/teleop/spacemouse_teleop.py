@@ -375,6 +375,7 @@ class SpaceMouseTeleop:
         self._last_pick = None
         self.quit = False
         self.n_overrun = 0
+        self.late_max = 0.0                       # worst lateness of a 100 Hz cycle start [s]
         self.n_reject_run = 0                     # consecutive IK rejections (deadlock watchdog)
         self._digit_buf, self._digit_t = "", 0.0  # multi-digit tag id entry
         self._recent_p = []                       # last ~10 s of TCP positions (insertion-axis estimate for h / j)
@@ -687,6 +688,15 @@ class SpaceMouseTeleop:
             parts.append(f"imu {self.imu.rate_hz():.0f} Hz (NOT calibrated: i flat on table, then k)")
         if self._last_tags:
             parts.append("tags " + ",".join(str(k) for k in self._last_tags))
+        health = getattr(self.camera, "health", None)
+        if health is not None:
+            ok, why = health()
+            cs = self.camera.stats.summary() if hasattr(self.camera, "stats") else None
+            if not ok:
+                parts.append(f"VISION DOWN: {why}")
+            elif cs is not None:
+                parts.append(f"{'vision' if getattr(self.camera, 'mode', '') == 'remote' else 'cam'} "
+                             f"{cs['result_fps']:.0f}/{cs['grab_fps']:.0f} fps {cs['lat_ms_mean']:.0f} ms")
         if not getattr(self.mouse, "connected", True):
             parts.append("PUCK LOST (USB) — holding")
         if self.gripper is not None and hasattr(self.gripper, "status_line"):
@@ -853,6 +863,17 @@ class SpaceMouseTeleop:
         f = getattr(self.detector, "size_for", None)
         return float(f(tag_id)) if f else self.tag_size
 
+    def _vision_ok(self, what):
+        """Before an automatic move that relies on the camera: is there a fresh view (and, in the
+        distributed setup, a live PC link)? Prints the reason and returns False otherwise."""
+        health = getattr(self.camera, "health", None)
+        if health is None:
+            return True
+        ok, why = health()
+        if not ok:
+            print(f"[vision] {what}: NOT started — {why}")
+        return ok
+
     def detect_tags(self):
         if self.camera is None or self.detector is None:
             return {}
@@ -891,7 +912,7 @@ class SpaceMouseTeleop:
             return
         import cv2
         frame, _, _, timestamp = self.camera.latest_frame()
-        if frame is None or time.monotonic() - timestamp > 0.4:
+        if frame is None or time.monotonic() - timestamp > getattr(self.camera, "fresh_s", 0.4):
             print("[camera] no fresh D405 frame")
             return
         directory = os.path.join(DATA_DIR, "logs")
@@ -902,6 +923,8 @@ class SpaceMouseTeleop:
 
     def show_tags(self):
         import visual_align as va  # noqa: WPS433
+        if self.camera is not None and not self._vision_ok("v (show tags)"):
+            return
         tags = self.detect_tags()
         if not tags:
             print("[teleop] camera: no tag" if self.camera is not None else "[teleop] no camera (--camera)")
@@ -921,12 +944,18 @@ class SpaceMouseTeleop:
 
     def save_station(self):
         import stations as stn  # noqa: WPS433
+        if self.camera is not None and not self._vision_ok("t (save station with its tag snapshot)"):
+            return
         existing = stn.list_stations()
         self.n_stations = max(self.n_stations, len(existing))
         self.n_stations += 1
         name = f"st_{self.n_stations:02d}"
         detection, detections = None, []
         tags = self.detect_tags()
+        if getattr(tags, "unavailable", False):
+            self.n_stations -= 1
+            print(f"[teleop] station NOT saved: no camera data ({tags.reason})")
+            return
         if tags:
             tid = min(tags, key=lambda k: np.linalg.norm(tags[k].T_cam_tag[:3, 3]))
             d = tags[tid]
@@ -960,6 +989,8 @@ class SpaceMouseTeleop:
                     print("[teleop] no station yet — press t over a tag first")
                     return
                 st = stn.Station.load(names[-1])
+        if self.camera is not None and st.anchor is not None and not self._vision_ok(f"go back to {st.name} + align"):
+            return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
         if self.last_station is not None and self.last_station.name != st.name:
             r = self.replay_transit(st)
@@ -1020,10 +1051,16 @@ class SpaceMouseTeleop:
         if self.camera is None:
             print(f"[teleop] {kind} teach needs the camera (--camera)")
             return
+        if not self._vision_ok(f"{kind} teach"):
+            return
         self._freeze_level("hover-teach lift")
         p_grasp, R_grasp = self.p.copy(), self.R.copy()
         # tags as seen from the grasp pose itself (camera still sees them inserted) → camera-guided descent
         grasp_tags = self.detect_tags()
+        if getattr(grasp_tags, "unavailable", False):          # else the station would silently lose its guided descent
+            self._release_level("teach aborted")
+            print(f"[teleop] {kind} teach: no camera data at the grasp pose ({grasp_tags.reason}) — nothing saved")
+            return
         grasp_dets = []
         if grasp_tags:
             g_id = min(grasp_tags, key=lambda k: np.linalg.norm(grasp_tags[k].T_cam_tag[:3, 3]))
@@ -1047,6 +1084,12 @@ class SpaceMouseTeleop:
             return
         self.s.hold(0.6)
         tags = self.detect_tags()
+        if getattr(tags, "unavailable", False):
+            self._wizard_end()
+            self._sync_target()
+            self._release_level("teach aborted")
+            print(f"[teleop] {kind} teach: no camera data at the hover ({tags.reason}) — staying here, nothing saved")
+            return
         if not tags:
             self._wizard_end()
             self._sync_target()
@@ -1277,6 +1320,9 @@ class SpaceMouseTeleop:
         if st is None or st.T_pre_grasp is None:
             print("[teleop] no approach stored for the last station (teach with h, or t then a)")
             return
+        if (self.camera is not None and (st.plate_reference is not None or st.anchors_grasp)
+                and not self._vision_ok(f"d (camera-checked descent into {st.name})")):
+            return                                  # never fall back to a blind descent when the view is missing
         self._wizard_begin(f"DESCEND to the grasp pose of {st.name}" + (" (camera-guided)" if st.anchors_grasp and self.camera is not None else ""))
         if self.imu_mode == "checkpoint":
             self.level_checkpoint(f"before descending into {st.name}", force=True)
@@ -1398,6 +1444,8 @@ class SpaceMouseTeleop:
     def camera_fit(self):
         if self.camera is None:
             print("[teleop] no camera (--camera)")
+            return
+        if not self._vision_ok("c (camera fit)"):
             return
         self._wizard_begin("CAMERA extrinsic wizard")
         T, ok, info = cw.camera_fit_wizard(self.s, self.detect_tags)
@@ -1592,6 +1640,8 @@ class SpaceMouseTeleop:
         try:
             while not self.quit:
                 now = time.perf_counter()
+                if n:
+                    self.late_max = max(self.late_max, now - next_t)
                 if now > next_t + dt:
                     self.n_overrun += 1
                     next_t = now
@@ -1615,7 +1665,9 @@ class SpaceMouseTeleop:
             if self.gripper is not None and hasattr(self.gripper, "close_driver"):
                 self.gripper.close_driver()
             print(f"[teleop] stopped after {n} cycles, {self.s.n_ik_fail} IK rejections, "
-                  f"{self.n_overrun} overruns")
+                  f"{self.n_overrun} overruns (worst cycle start {self.late_max*1e3:.1f} ms late)")
+            if self.camera is not None and hasattr(self.camera, "stats_line"):
+                print(f"[teleop] {self.camera.stats_line()}")
 
 
 # ----------------------------------------------------------------------------
@@ -1732,6 +1784,22 @@ def _parse():
     ap.add_argument("--transit-mm", type=float, default=0.0,
                     help="b/1-9: fly over the top this high above the higher of start/goal [mm]; 0 = plain joint move")
     ap.add_argument("--no-depth-guard", action="store_true", help="do not use the D405 depth during transits")
+    vg = ap.add_argument_group("distributed vision (Jetson grabs, desktop PC detects; see README)")
+    vg.add_argument("--vision-listen", metavar="HOST:PORT", default=None,
+                    help="with --camera: do NOT detect here; send frames to tools/vision_pc.py on the PC, which "
+                         "connects to this address (the direct-link IP, e.g. 192.168.50.2:5810)")
+    vg.add_argument("--vision-peer", metavar="IP", default=None, help="accept the vision PC only from this IP")
+    vg.add_argument("--vision-fps", type=float, default=15.0,
+                    help="max frames/s sent to the PC (raw 1280x720 colour+depth ≈ 37 Mbit per frame)")
+    vg.add_argument("--vision-color", choices=["raw", "jpeg"], default="raw",
+                    help="raw = bit-exact BGR8 (default); jpeg = much smaller colour (scene-dependent), lossy; depth is always raw Z16")
+    vg.add_argument("--vision-jpeg-quality", type=int, default=95)
+    vg.add_argument("--vision-timeout", type=float, default=1.5,
+                    help="a vision-guided step waits at most this long for a PC result of a NEW frame [s]")
+    vg.add_argument("--vision-plate-timeout", type=float, default=10.0, help="... for the PC's plate (FastSAM) answer [s]")
+    vg.add_argument("--vision-source", default="d405",
+                    help="d405 (default) | synthetic (rendered tag, for dry runs) | COLOR.png[,DEPTH16.png]")
+    vg.add_argument("--camera-fps", type=int, default=30, help="D405 frame rate (5/15/30 at 1280x720)")
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true", help="replay the recorded drive as-is (sped up) instead of the smoothed version")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
@@ -1799,9 +1867,16 @@ class _Tee:
 def main():
     a = _parse()
     plate_detector = None
+    remote = a.vision_listen is not None
+    if remote and not a.camera:
+        raise SystemExit("--vision-listen requires --camera")
+    if remote and a.plate_model:
+        raise SystemExit("distributed mode: FastSAM runs on the PC — give --plate-model to tools/vision_pc.py there, "
+                         "not to the Jetson (keep --plate-pick-id/--plate-roi/--plate-rim-mm here)")
     if a.plate_pick_id is not None:
-        if not (a.plate_model and a.plate_roi and a.plate_rim_mm is not None):
-            raise SystemExit("plate teaching requires --plate-model, --plate-roi and --plate-rim-mm")
+        if not ((a.plate_model or remote) and a.plate_roi and a.plate_rim_mm is not None):
+            raise SystemExit("plate teaching requires --plate-model (or --vision-listen + the PC's --plate-model), "
+                             "--plate-roi and --plate-rim-mm")
         if not (all(np.isfinite(a.plate_size_mm)) and a.plate_size_mm[0] > a.plate_size_mm[1] > 0
                 and np.isfinite(a.plate_rim_mm)):
             raise SystemExit("invalid plate dimensions or rim height")
@@ -1897,14 +1972,6 @@ def main():
               f"real-time correction {'CHECKPOINT mode (--imu-checkpoint: at hovers, before d, key L)' if a.imu_checkpoint else ('ON (--imu-loop)' if a.imu_loop else 'OFF — FK only, IMU calibrates (i/k) and monitors')}")
         if imu.rate_hz() < 50:
             print("[teleop] IMU rate is low — tools/wt901c_check.py --set-rate 200 --set-bandwidth 98")
-    camera = detector = None
-    if a.camera:
-        import vision_d405 as vd  # noqa: WPS433
-        d405 = vd.D405Camera()
-        detector = vd.TagDetector(d405.intrinsics(), tag_size_map)
-        camera = vd.CameraWorker(d405, detector, view=a.view, rotate=a.view_rotate)   # background grab + detect (+ window)
-        print(f"[teleop] D405 ready, tag sizes: {detector.describe()}" + (" — live window on (--view)" if a.view else ""))
-
     gripper = None
     if a.xl430:
         from xl430_adapter import XL430TeleopGripper  # noqa: WPS433
@@ -1915,6 +1982,28 @@ def main():
     elif a.gripper and not (a.dry_run or a.sim):
         gripper = Gripper(robot, force=a.gripper_force)
         print(f"[teleop] gripper ready ({gripper.mode} mode, open {gripper.open_m*1e3:.0f} mm)")
+
+    # the camera comes last: its grab thread + window are the only things that need a close() on an early exit
+    camera = detector = None
+    if a.camera and remote:
+        import vision_remote as vr  # noqa: WPS433
+        camera, detector = vr.open_remote_camera(a.vision_listen, tag_size_map, source=a.vision_source,
+                                                 peer=a.vision_peer, fps=a.vision_fps, color_enc=a.vision_color,
+                                                 jpeg_quality=a.vision_jpeg_quality, timeout=a.vision_timeout,
+                                                 plate_timeout=a.vision_plate_timeout, camera_fps=a.camera_fps)
+        plate_detector = vr.RemotePlate()          # FastSAM on the PC; stations with a plate reference work as before
+        print(f"[teleop] D405 frames go to the vision PC; tag sizes (from this setup file): {detector.describe()}"
+              + (" — --view ignored here: the window is tools/vision_pc.py --view on the PC" if a.view else ""))
+    elif a.camera:
+        import vision_d405 as vd  # noqa: WPS433
+        if a.vision_source != "d405":              # same synthetic / recorded input as the distributed mode (comparisons)
+            import vision_remote as vr  # noqa: WPS433
+            d405 = vr.LocalAdapter(vr.make_source(a.vision_source, a.camera_fps))
+        else:
+            d405 = vd.D405Camera(fps=a.camera_fps)
+        detector = vd.TagDetector(d405.intrinsics(), tag_size_map)
+        camera = vd.CameraWorker(d405, detector, view=a.view, rotate=a.view_rotate)   # background grab + detect (+ window)
+        print(f"[teleop] D405 ready, tag sizes: {detector.describe()}" + (" — live window on (--view)" if a.view else ""))
 
     with RawKeys() as keys:
         tele = SpaceMouseTeleop(streamer, mouse, cfg, keys, imu=imu, level=level,

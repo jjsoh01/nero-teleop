@@ -19,12 +19,14 @@ class PlateError(ValueError):
 
 
 class PlateDetector:
-    def __init__(self, model_path):
+    def __init__(self, model_path, device=None):
+        """device: None (ultralytics default), "cpu" or "cuda:0" — a PC without an NVIDIA GPU uses "cpu"."""
         from pathlib import Path
         if not Path(model_path).is_file():
             raise PlateError(f"FastSAM weight file not found: {model_path}")
         from ultralytics import FastSAM
         self.model = FastSAM(model_path)
+        self.device = device
 
     def outline(self, frame, roi):
         """ROI is x,y,w,h in raw D405 pixels. Return four cyclic image corners."""
@@ -34,8 +36,8 @@ class PlateDetector:
         if min(x, y) < 0 or min(rw, rh) < 12 or x + rw > w or y + rh > h:
             raise PlateError(f"ROI {roi} is outside the {w}x{h} image or too small")
         # A box prompt selects the intended plate among stacked shelves without CLIP.
-        result = self.model(frame, bboxes=[x, y, x + rw, y + rh],
-                            retina_masks=True, verbose=False)[0]
+        result = self.model(frame, bboxes=[x, y, x + rw, y + rh], retina_masks=True, verbose=False,
+                            **({"device": self.device} if getattr(self, "device", None) else {}))[0]
         polygons = [] if result.masks is None else result.masks.xy
         if len(polygons) != 1:
             raise PlateError("FastSAM could not isolate one plate")
@@ -92,9 +94,15 @@ def metric_pose(quad, intr, T_tool_cam, tag_xyz, up_tool, rim_mm, size_mm):
 def observe(detector, camera, streamer, T_tool_cam, station, settings, after=0.0):
     if detector is None or camera is None or not hasattr(camera, "latest_frame"):
         raise PlateError("plate station needs --camera and --plate-model")
-    frame, _, tags, timestamp = camera.latest_frame()
-    if frame is None or timestamp <= after or time.monotonic() - timestamp > 0.4:
-        raise PlateError("no fresh D405 frame")
+    quad = None
+    if getattr(camera, "mode", None) == "remote":
+        # distributed (Jetson + PC): tags and rim come from ONE frame grabbed after `after`,
+        # both computed on the PC; link loss / timeout raises VisionUnavailable (a RuntimeError)
+        tags, quad, _, _ = camera.plate_snapshot(settings["roi"], after=after)
+    else:
+        frame, _, tags, timestamp = camera.latest_frame()
+        if frame is None or timestamp <= after or time.monotonic() - timestamp > 0.4:
+            raise PlateError("no fresh D405 frame")
     tag = tags.get(station.anchor.tag_id) if station.anchor else None
     if tag is None:
         raise PlateError("fixed hotel tag missing in the plate frame")
@@ -104,7 +112,8 @@ def observe(detector, camera, streamer, T_tool_cam, station, settings, after=0.0
     if np.linalg.norm(offset[:3, 3]) > 0.015 or np.linalg.norm(log_rot(offset[:3, :3])) > math.radians(6):
         raise PlateError("return to the tag-aligned hover first")
     up_tool = streamer.R.T @ streamer.up
-    quad = detector.outline(frame, settings["roi"])
+    if quad is None:
+        quad = detector.outline(frame, settings["roi"])
     return metric_pose(quad, camera.intrinsics, T, tag_pose[:3, 3], up_tool,
                        settings["rim_mm"], settings["size_mm"])
 

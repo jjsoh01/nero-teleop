@@ -361,3 +361,123 @@ bash tools/start.sh --camera --view --xl430 --plate-model ~/models/FastSAM-s.pt 
 - 림이 선반/핑거에 가려지거나, 크기가 맞지 않거나, 고정 태그를 잃거나, TCP 보정이 8 mm 또는 4°를 넘으면 하강을 중단한다. 보정 이동의 충돌 여유는 실제 슬롯 기준으로 확인한다. 모델 옵션이 없는 기존 스테이션과 플레이스는 기존 경로를 사용한다.
 
 이 구현은 RoboCulture의 플레이트 외곽 정렬 방법에서 아이디어를 얻어 NERO용으로 새로 작성했다. FastSAM의 박스 프롬프트, 태그 기준 수평면 투영, 림 실측 검증을 사용한다. FastSAM 가중치는 별도로 받는다. [RoboCulture 논문/코드](https://github.com/ac-rad/roboculture) · [Ultralytics FastSAM](https://docs.ultralytics.com/models/fast-sam/)
+
+## 분산 실행: Jetson(로봇 옆) + 데스크톱(비전) — 선택
+
+로봇 주변기기(USB-CAN, D405, SpaceMouse, 그리퍼 OpenRB, IMU)는 전부 **Jetson**에 꽂고, 데스크톱과는 랜선 한 가닥으로 직결한다. 옵션 `--vision-listen`을 안 주면 지금까지와 똑같이 한 컴퓨터에서 돈다(`tools/start.sh --camera` 그대로).
+
+| 어디서 | 하는 일 |
+|---|---|
+| Jetson | SpaceMouse, 100 Hz 루프·IK·CAN, 그리퍼·IMU, D405 프레임 획득(**정렬 안 함**), DepthGuard(자기 raw depth로 로컬 계산), 스테이션·경로·레시피·`nero_setup.json` 저장 |
+| 데스크톱 | `tools/vision_pc.py`: raw depth→color 정렬, AprilTag 검출, (요청 시) FastSAM 플레이트 림, 영상 창 |
+
+기존 로컬 모드에서는 teleop 프로세스 안의 카메라 스레드가 매 프레임(30 fps) `rs.align`(CPU) + 전체 프레임 aruco + PnP + (`--view`면) `imshow`를 했다. 분산 모드에서 Jetson은 프레임을 잡아 복사·전송만 한다.
+
+**동작 방식**
+- PC가 "준비됨"을 보낼 때만 Jetson이 **가장 최신 프레임 1장**을 보낸다(전송 중 최대 1장, 큐 없음). 느린 PC는 프레임을 건너뛸 뿐 옛 장면이 쌓이지 않는다.
+- 프레임마다 Jetson이 `id`와 Jetson `monotonic` 획득 시각을 붙이고, PC는 그대로 돌려준다. 지연은 Jetson 시계로만 계산한다(PC는 자기 처리 시간만 ms로 보고).
+- 100 Hz 루프는 캐시된 값만 읽는다. PC가 꺼지거나 선이 빠져도 퍽 조작은 그대로다(테스트: PC 프로세스를 SIGSTOP한 상태에서 3 s 루프, 시작 지연 최대 < 50 ms 확인).
+- `t`/`h`/`j`/`d`/`b`·숫자/`c`/`v`는 시작 전에 비전 상태를 확인하고, PC 미연결·결과 1 s 이상 끊김·D405 무응답이면 **이유를 출력하고 시작하지 않는다**. 동작 중 결과가 `--vision-timeout`(1.5 s) 안에 안 오면 정렬/카메라 하강은 그 자리에서 실패로 멈춘다 — 카메라 하강은 "태그 가림"과 "데이터 없음"을 구분해서, 데이터가 없으면 blind로 계속 내려가지 않는다.
+- 태그 정렬과 `d`는 **호출 이후에 획득된** 프레임의 결과만 쓴다. 플레이트는 정지 시각 이후에 획득된 **한 프레임**에서 태그와 림을 같이 계산해 돌려준다(보정 이동 후 재검출도 새 정지 시각 기준).
+- DepthGuard(`--transit-mm`을 줄 때만 쓰임)는 depth가 없거나 0.5 s보다 오래되면 transit을 시작하지 않거나 그 자리에서 멈춘다(로컬 모드도 동일하게 바뀜 — 예전엔 조용히 감시를 건너뛰었음).
+- 캘리브레이션은 Jetson 한 곳에만 있다: 연결 시 Jetson이 D405 color/depth intrinsics, depth→color extrinsics, depth scale(Z16 단위), `nero_setup.json`의 태그 크기·후보를 PC로 보낸다. PC에서 식별한 태그 크기는 결과와 함께 Jetson으로 돌아온다. PC에는 설정 파일이 없다.
+
+**대역폭(계산값, 실측 아님)** — 1280×720 한 프레임: BGR8 2.76 MB + Z16 1.84 MB = 36.9 Mbit.
+기본은 `--vision-color raw --vision-fps 15` ≈ 553 Mbit/s: 인코딩 CPU 0, 색 무손실(로컬 모드와 같은 픽셀 → 티칭 스냅샷·ROI·투명 림 검출 조건이 그대로), depth는 항상 raw Z16. 해상도는 유지(ROI 픽셀 좌표 보존). 30 fps가 필요하거나 링크가 모자라면 `--vision-color jpeg --vision-jpeg-quality 95`(색만 손실 압축, Jetson CPU에서 인코딩). JPEG는 태그 코너 서브픽셀과 투명 림 경계를 미세하게 바꿀 수 있으므로, 쓰려면 같은 hover에서 raw/jpeg의 `v` 결과와 플레이트 잔차를 비교한 뒤에 쓴다. 정렬은 `average_detection`이 결과 6개를 기다리므로 전송 fps가 낮을수록 정렬 1회가 느려진다.
+
+### A. 1회 준비
+
+**데스크톱에서** (현재 데이터 백업 → 네트워크 → 데이터를 Jetson으로 복사)
+```bash
+cd ~/nero-teleop
+tar czf backup/data_before_jetson_$(date +%Y%m%d).tar.gz src/data/nero_setup.json src/data/stations src/data/paths src/data/recipes src/gripper_cal.json
+# 직결 IP (유선 NIC 이름은 ip -br link 로 확인, 이 데스크톱은 enp11s0). 게이트웨이 없음 → 인터넷은 기존 Wi-Fi 그대로
+sudo nmcli con add type ethernet ifname enp11s0 con-name nero-link ipv4.method manual ipv4.addresses 192.168.50.1/24 ipv6.method disabled
+sudo nmcli con up nero-link
+# 비전 패키지: 기존 ~/venv에 이미 있음. 새로 만들 때만:
+#   python3 -m venv ~/venv && ~/venv/bin/pip install -U pip && ~/venv/bin/pip install -r requirements-pc.txt
+# 플레이트(FastSAM)까지 PC에서: requirements-pc-plate.txt 의 안내대로 torch(CPU 또는 CUDA) → ultralytics
+bash tools/env_check.sh --pc                     # cv2.aruco.ArucoDetector / torch CUDA 유무 확인
+```
+Jetson 준비(아래)가 끝난 다음, 실제 쓰던 데이터를 Jetson으로 복사한다. **git clone한 기본값이 아니라 이 데스크톱의 파일이 정본**이다(커밋 안 된 `nero_setup.json`·`gripper_cal.json` 변경, 추적 안 된 스테이션, git 제외된 `paths/*.npz` 포함):
+```bash
+rsync -av --relative src/data/nero_setup.json src/data/stations src/data/paths src/data/recipes src/gripper_cal.json \
+  <jetson-user>@192.168.50.2:nero-teleop/
+```
+이후로는 **Jetson 쪽이 정본**이다(`i`/`k`/`c`/`m` 위저드와 `h`/`j`/`w` 티칭이 거기에 쓴다). 데스크톱의 사본은 더 이상 갱신되지 않으니 데스크톱에서 다시 teleop를 돌릴 거면 먼저 Jetson에서 같은 rsync로 되가져온다. PC에는 캘리브레이션 파일이 필요 없다.
+
+**Jetson에서** (JetPack 6 / Ubuntu 22.04 / Python 3.10 기준. x86 `~/venv`는 복사하지 말고 새로 만든다)
+```bash
+sudo apt update && sudo apt install -y python3-venv python3-dev git can-utils rsync libhidapi-hidraw0
+git clone https://github.com/jjsoh01/nero-teleop.git ~/nero-teleop && cd ~/nero-teleop
+python3 -m venv ~/venv && ~/venv/bin/pip install -U pip && ~/venv/bin/pip install -r requirements-jetson.txt   # torch/ultralytics 없음
+sudo cp tools/udev/99-hidraw-permissions.rules tools/udev/99-realsense-libusb.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger
+sudo usermod -aG dialout,plugdev $USER          # 로그아웃/로그인 후 적용
+# 직결 IP (NIC 이름은 ip -br link 로 확인)
+sudo nmcli con add type ethernet ifname <jetson-eth> con-name nero-link ipv4.method manual ipv4.addresses 192.168.50.2/24 ipv6.method disabled
+sudo nmcli con up nero-link && ping -c3 192.168.50.1
+bash tools/env_check.sh                         # 아래 항목 확인
+```
+`tools/start.sh`는 `PY=${PY:-$HOME/venv/bin/python}`를 쓴다 → 위 venv 경로 그대로면 설정할 것 없음.
+
+`env_check.sh`가 보여주는 것(읽기만 함):
+- **CAN**: CAN 인터페이스마다 이름·드라이버·상태. USB 어댑터는 `driver=gs_usb`. Jetson 내장 CAN(`mttcan`)이 로드돼 있으면 USB 어댑터가 `can1`일 수 있다 → `CAN=can1 bash tools/start.sh ...`. `gs_usb kernel module: NOT FOUND`면 이 커널에 모듈이 없는 것(커널 모듈 빌드 필요). 수동: `ip -br link | grep can`, `ethtool -i can0`.
+- **D405**: `pyrealsense2`로 장치 이름·시리얼·펌웨어·**USB 타입**(3.x여야 1280×720 color+depth 가능). 수동: `~/venv/bin/python -c "import pyrealsense2 as rs; print([d.get_info(rs.camera_info.name) for d in rs.context().query_devices()])"`. PyPI에 aarch64용 `pyrealsense2` 휠이 있음(2.59.2 cp310 확인); 설치가 안 되는 Python/JetPack 조합이면 librealsense를 `-DBUILD_PYTHON_BINDINGS=ON`으로 소스 빌드.
+- **SpaceMouse**: 3Dconnexion hidraw 노드의 읽기/쓰기 권한(udev 규칙 + `plugdev`).
+- **그리퍼/IMU**: `/dev/serial/by-id/*ROBOTIS*`(OpenRB-150), `/dev/ttyUSB*`(WT901C) 권한(`dialout`). 레일 Uno는 `/dev/ttyACM0`.
+- **ArucoDetector**: `cv2.aruco.ArucoDetector`로 AprilTag 36h11 검출기 생성 가능 여부. 분산 모드에서 태그는 PC가 처리하므로 PC에서 `--pc`로 확인한다(Jetson에도 같은 opencv-contrib이 있으면 로컬 모드로 되돌릴 수 있음).
+
+FastSAM을 **Jetson에서** 돌리고 싶을 때만(분산 모드에선 불필요): `cat /etc/nv_tegra_release`, `dpkg-query -W nvidia-jetpack`로 JetPack 버전을 확인하고, NVIDIA가 그 JetPack용으로 배포한 PyTorch 휠 + 그에 맞춰 빌드한 torchvision을 설치한 뒤 `ultralytics`를 넣는다. 설치 후 `~/venv/bin/python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`가 `True`인지 확인 — pip가 PyPI의 일반 aarch64 torch로 바꿔 깔면 GPU를 못 쓴다.
+
+### B. 매번 실행 (순서대로)
+
+**1) 데스크톱에서** — 먼저 띄워 두면 Jetson이 뜰 때까지 1 s마다 재접속을 시도한다
+```bash
+cd ~/nero-teleop
+~/venv/bin/python tools/vision_pc.py --jetson 192.168.50.2:5810 --view
+# 플레이트 스테이션도 쓸 때: --plate-model ~/models/FastSAM-s.pt [--plate-device cpu]   (기본 auto: GPU 있으면 cuda:0)
+# 창: s = 원본 컬러 프레임 저장(plate_check.py --image 용), q = 종료
+```
+**2) Jetson에서**
+```bash
+cd ~/nero-teleop
+bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810 --vision-peer 192.168.50.1
+# 플레이트 티칭: --plate-pick-id <ID> --plate-roi X Y W H --plate-rim-mm <mm>  (--plate-model은 PC 쪽에만)
+# 레시피:  ~/venv/bin/python src/demo/run_demo.py --recipe ... --camera --xl430 --vision-listen 192.168.50.2:5810
+```
+`--view`는 Jetson에선 무시되고 창은 PC에 뜬다(teleop 오버레이 문구도 PC 창에 표시). HUD에 `vision 15/30 fps 40 ms`(결과/획득 fps, 획득→결과 평균) 또는 `VISION DOWN: 이유`가 나온다. `--vision-listen`은 직결 IP에만 바인딩하고 `--vision-peer`로 PC IP만 받는다(이 결과가 팔을 움직이므로). Jetson에 ufw를 켰다면 `sudo ufw allow from 192.168.50.1 to any port 5810 proto tcp`.
+
+옵션: `--vision-fps 15`, `--vision-color raw|jpeg`, `--vision-jpeg-quality 95`, `--vision-timeout 1.5`, `--vision-plate-timeout 10`(CPU FastSAM이 느리면 올림), `--camera-fps 30`.
+
+### C. 로봇을 움직이지 않고 검증 (`--dry-run`)
+
+**같은 PC에서 (하드웨어 없음)**
+```bash
+~/venv/bin/python -m unittest tests.test_vision_distributed -v      # 두 프로세스 왕복, 오래된 응답, 끊김/재접속, PC 정지 중 루프 주기, 플레이트, DepthGuard
+mkdir -p /tmp/x && cp src/data/nero_setup.json /tmp/x/
+~/venv/bin/python tools/vision_pc.py --jetson 127.0.0.1:5810 --view &        # 터미널 1 ("PC")
+~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --synthetic-mouse --seconds 30 \
+  --camera --vision-listen 127.0.0.1:5810 --vision-source synthetic --setup /tmp/x/nero_setup.json   # 터미널 2 ("Jetson")
+```
+**두 장비, 실제 D405 + SpaceMouse, 팔은 가짜** — 데스크톱은 B-1 그대로, Jetson에서:
+```bash
+mkdir -p /tmp/x && cp src/data/nero_setup.json /tmp/x/
+~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --camera \
+  --vision-listen 192.168.50.2:5810 --vision-peer 192.168.50.1 --setup /tmp/x/nero_setup.json
+```
+확인: PC 창에 태그 → Jetson에서 `v`로 태그 출력 → **랜선을 뽑으면** HUD `VISION DOWN`, `v`/`b`가 이유를 출력하고 거부, 퍽으로 가짜 팔(HUD `p=`)은 계속 움직임 → 다시 꽂으면 PC가 자동 재접속. 드라이런에서도 `t`/`h`/`j`/`w`는 실제 `src/data/stations/`에 쓰므로 누르지 않는다. 끝나면 드라이런 로그(`src/data/logs/teleop_*.log`)는 지우고 `teleop_latest.log` 링크를 마지막 실전 로그로 되돌린다.
+
+### D. 로컬 vs 분산 비교 (같은 조건)
+
+Jetson에서 같은 길이로 두 번 돌리고 종료 줄을 비교한다:
+```bash
+~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --synthetic-mouse --seconds 120 --camera --setup /tmp/x/nero_setup.json
+~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --synthetic-mouse --seconds 120 --camera --vision-listen 192.168.50.2:5810 --setup /tmp/x/nero_setup.json
+```
+```
+[teleop] stopped after 12001 cycles, 0 IK rejections, N overruns (worst cycle start X ms late)
+[teleop] camera (local): grab .. fps, results .. fps, grab→result .. ms mean / .. p95 / .. max (...)
+[teleop] vision (PC 192.168.50.1): grab .. fps, results .. fps, grab→result .. ms ...; PC processing .. ms mean
+```
+`grab→result`은 두 모드 모두 Jetson 시계로 "프레임 획득 → 태그 결과 사용 가능"이다. 로컬 `--view` 창 비용까지 보려면 로컬에 `--view`를 붙인 회차를 하나 더 돈다. 마우스 커서 버벅임은 이 숫자로는 안 잡히므로 같이 체감하고, `tegrastats`/`top`으로 CPU를 본다. 실제 팔에서는 `bash tools/start.sh --camera` 와 `... --camera --vision-listen ...`을 같은 동작으로 돌리고 `q`로 끝낸 뒤 같은 두 줄을 비교한다. D405 없이 입력을 맞추려면 두 회차 모두 `--vision-source synthetic`.

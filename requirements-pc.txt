@@ -1,0 +1,4 @@
+# Desktop (vision side): tools/vision_pc.py — depth alignment + AprilTags. No robot drivers needed.
+#   python3 -m venv ~/venv && ~/venv/bin/pip install -U pip && ~/venv/bin/pip install -r requirements-pc.txt
+numpy>=1.24
+opencv-contrib-python>=4.7      # cv2.aruco.ArucoDetector

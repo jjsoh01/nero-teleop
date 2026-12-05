@@ -1,0 +1,6 @@
+# Desktop, only for plate stations (tools/vision_pc.py --plate-model FastSAM-s.pt).
+# Install torch FIRST for your hardware, then this file:
+#   no NVIDIA GPU:  ~/venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   NVIDIA GPU:     the matching CUDA command from https://pytorch.org/get-started/locally/
+#   then:           ~/venv/bin/pip install -r requirements-pc-plate.txt
+ultralytics>=8.1

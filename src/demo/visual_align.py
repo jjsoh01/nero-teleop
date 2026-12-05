@@ -69,6 +69,8 @@ def average_detection(detect, tag_id, n=6, wait=0.0):
     Ts = []
     for _ in range(n):
         d = detect()
+        if getattr(d, "unavailable", False):
+            return None                                   # no camera data at all: do not average stale views
         if tag_id in d:
             Ts.append(np.asarray(d[tag_id].T_cam_tag, float))
         if wait:
@@ -161,6 +163,10 @@ def transit_to(streamer, p_goal, R_goal, transit_m=0.10, guard=None, cam_fwd_too
     h_top = max(h0, h1) + transit_m
     if guard is not None:
         top, n = guard.clearance(p0, p_goal)
+        if n < 0:                                   # guard requested but blind: do not fly unguarded
+            why = f"blocked by the depth guard: {guard.last_reason} — not starting the transit"
+            log(f"[transit] {why}")
+            return False, why
         if top is not None:
             need = top + 0.06
             log(f"[transit] depth: {n} pts in the corridor, highest {1e3*(top - min(h0, h1)):.0f} mm above the lower station"
@@ -177,7 +183,7 @@ def transit_to(streamer, p_goal, R_goal, transit_m=0.10, guard=None, cam_fwd_too
             if streamer.move_line(p, R, v=v / attempt, w=w / attempt, abort=abort):
                 return True, ""
             if guard is not None and getattr(guard, "_last_blocked", False):
-                return False, "blocked by the depth guard"
+                return False, "blocked by the depth guard" + (f": {guard.last_reason}" if getattr(guard, "last_reason", "") else "")
             why = streamer.last_reject
             if attempt == 1:
                 log(f"[transit] {name}: {why} — re-syncing and retrying slower")
@@ -254,6 +260,11 @@ def return_and_align(streamer, detect, station, T_tool_cam, back_m=0.05, up_m=0.
     streamer.hold(0.5)
     out["pre_ok"] = True
     tags = detect()
+    if getattr(tags, "unavailable", False):
+        why = f"vision unavailable: {getattr(tags, 'reason', '')}"
+        log(f"[return] at the pre-pose, {why} — not aligning")
+        out["result"] = AlignResult(False, 0, float("nan"), float("nan"), reason=why)
+        return out
     sc = station_correction(station, tags, T_tool_cam)
     if sc is None:
         log(f"[return] at the pre-pose but no taught tag of {station.name} in view "
@@ -290,6 +301,9 @@ def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=0
     rot_budget = None if rot_max_deg is None else math.radians(rot_max_deg)
     for it in range(1, max_iters + 1):
         tags = detect()
+        if getattr(tags, "unavailable", False):
+            return AlignResult(False, it - 1, float("nan"), float("nan"), hist,
+                               reason=f"vision unavailable: {getattr(tags, 'reason', '')}")
         a = visible_anchor(station, tags)
         if a is None:
             return AlignResult(False, it - 1, float("nan"), float("nan"), hist,
@@ -378,6 +392,9 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
     travelled, blind, steps = 0.0, 0.0, 0
     for k in range(n_steps + 2):
         tags = detect()
+        if getattr(tags, "unavailable", False):        # no data ≠ tag occluded: never continue blind on a dead view
+            return dict(ok=False, steps=steps, blind_mm=blind * 1e3, final_mm=float("nan"), final_deg=float("nan"),
+                        reason=f"vision unavailable after {travelled*1e3:.0f} mm: {getattr(tags, 'reason', '')} — stopped")
         sc = station_correction(gv, tags, T_tool_cam)
         remaining_est = L - travelled
         lateral = np.zeros(3)

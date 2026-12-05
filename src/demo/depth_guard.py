@@ -92,7 +92,12 @@ def ahead_blocked(points, p_tcp, dir_move, up, ahead_m=0.10, lateral_m=0.08, bel
 
 
 class DepthGuard:
-    """Binds the camera worker, the extrinsic and the streamer (for FK)."""
+    """Binds the camera worker, the extrinsic and the streamer (for FK).
+
+    No fresh depth = no guarding = the guarded move does NOT run: clearance() returns
+    n = -1 and abort_fn() stops the move, both with the reason in last_reason. In the
+    distributed setup the depth comes from the Jetson's own newest raw frame
+    (worker.latest_cloud_cam), so the guard does not depend on the PC link."""
 
     def __init__(self, worker, T_tool_cam, streamer, log=print, stride=6, max_age=0.5):
         self.w, self.T_tool_cam, self.s, self.log = worker, np.asarray(T_tool_cam, float), streamer, log
@@ -100,26 +105,39 @@ class DepthGuard:
         self._last_eval = 0.0
         self._last_blocked = False
         self.last_count = 0
+        self.last_reason = ""
 
     def points_base(self):
-        """Current depth frame as base-frame points, or None (no/old frame)."""
-        color, depth, tags, t = self.w.latest_frame()
-        if depth is None or time.monotonic() - t > self.max_age:
+        """Current depth frame as base-frame points, or None (no/old frame; why in last_reason)."""
+        if hasattr(self.w, "latest_cloud_cam"):
+            pts_cam, t = self.w.latest_cloud_cam(self.stride)
+        else:
+            color, depth, tags, t = self.w.latest_frame()
+            pts_cam = None if depth is None else cloud_cam(depth, self.w.intrinsics, self.stride)
+        age = time.monotonic() - t if t else float("inf")
+        if pts_cam is None or age > self.max_age:
+            self.last_reason = ("no depth frame" if pts_cam is None else
+                                f"newest depth frame is {age:.2f} s old (> {self.max_age:.1f} s)")
             return None
         q = self.s.q_meas if self.s.q_meas is not None else self.s.q_cmd
         R, p = self.s.fk(q)
         T_base_cam = make_T(R, p) @ self.T_tool_cam
-        return to_base(cloud_cam(depth, self.w.intrinsics, self.stride), T_base_cam)
+        return to_base(pts_cam, T_base_cam)
 
     def clearance(self, p_a, p_b, radius=0.10):
+        """(top or None, n points); n = -1 means NO DEPTH DATA (not 'nothing there')."""
+        self._last_blocked, self.last_reason = False, ""        # a new transit starts unblocked
         pts = self.points_base()
         if pts is None:
-            return None, 0
+            return None, -1
         return corridor_top(pts, p_a, p_b, self.s.up, radius)
 
     def abort_fn(self, dir_move, ahead_m=0.10, every=0.1):
-        """Callable for move_line(abort=...): re-evaluates the depth box every `every` s."""
+        """Callable for move_line(abort=...): re-evaluates the depth box every `every` s.
+        Also stops when the depth stream has gone stale (the guard cannot see)."""
         self._last_eval, self._last_blocked = 0.0, False      # fresh state per leg / direction
+        self.last_reason = ""
+
         def f():
             now = time.monotonic()
             if now - self._last_eval < every:
@@ -127,11 +145,14 @@ class DepthGuard:
             self._last_eval = now
             pts = self.points_base()
             if pts is None:
-                self._last_blocked = False
-                return False
+                if not self._last_blocked:
+                    self.log(f"[guard] {self.last_reason} — cannot watch the path, stopping")
+                self._last_blocked = True
+                return True
             blocked, k = ahead_blocked(pts, self.s.p, dir_move, self.s.up, ahead_m=ahead_m)
             self.last_count = k
             if blocked and not self._last_blocked:
+                self.last_reason = f"obstacle: {k} depth points within {ahead_m*1e2:.0f} cm ahead"
                 self.log(f"[guard] obstacle {k} pts within {ahead_m*1e2:.0f} cm ahead — stopping")
             self._last_blocked = blocked
             return blocked

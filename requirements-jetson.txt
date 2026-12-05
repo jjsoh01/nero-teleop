@@ -1,0 +1,12 @@
+# Jetson (robot side): arm, CAN, SpaceMouse, IMU, gripper, D405 grab. NO torch / ultralytics needed
+# when FastSAM runs on the desktop (tools/vision_pc.py --plate-model).
+#   python3 -m venv ~/venv && ~/venv/bin/pip install -U pip && ~/venv/bin/pip install -r requirements-jetson.txt
+numpy>=1.24
+opencv-contrib-python>=4.7      # JPEG option, V key, and --camera WITHOUT --vision-listen (local tags) as a fallback
+pyrealsense2>=2.55              # aarch64 cp310 wheels exist on PyPI (checked for 2.59.2); else build librealsense
+pyspacemouse>=2.1
+pyserial>=3.5
+python-can>=4.0
+dynamixel-sdk>=3.7
+scipy>=1.10                     # camera-fit wizard (key c)
+pyAgxArm @ git+https://github.com/agilexrobotics/pyAgxArm.git@d90e234ba8e408cfa964b38aa9120b3131fc9f85
