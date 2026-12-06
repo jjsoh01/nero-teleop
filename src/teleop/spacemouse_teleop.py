@@ -31,7 +31,7 @@ Modes (puck button 1 / key l)
 Keys                                   puck buttons
     l  lock / free                      btn0 (hold) fine ×0.2
     f  fine toggle                      btn1        lock / free
-    SPACE hold     s  resync     q  quit
+    SPACE hold     S  resync     q  quit     s (or X) rail stop
     p  save point (nero_cli waypoint JSON)
     t  save STATION (pose + tag snapshot if --camera sees one)
     a  set APPROACH of the last station = current pose (drive down first)
@@ -386,6 +386,10 @@ class SpaceMouseTeleop:
         self._last_tags = {}
         self.rail = None                          # rail_remote.RailRemote / RailLocal (--rail-listen / --rail-port)
         self._rail_armed_t = 0.0                  # x pressed: the next 1/2/3 within 3 s moves the rail
+        self.control = None                       # control_link.ControlServer (--control-listen, tools/gui_pc.py)
+        self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
+        self._busy_what = None                    # what that blocking move is (wizards)
+        self._stations_cache, self._stations_t = [], 0.0
         self.s.on_resync = self._after_resync
         self._sync_target()
 
@@ -551,6 +555,7 @@ class SpaceMouseTeleop:
     # ---- one cycle ------------------------------------------------------------
     def step(self, dt, t_now):
         cfg = self.cfg
+        self._t_step = time.monotonic()
         axes, buttons = self.mouse.read()
         if axes is None or (time.monotonic() - self.mouse.last_t) > 0.25 and np.any(np.abs(axes) > 0.02):
             axes = np.zeros(6)                      # device gone → stop, don't coast
@@ -666,6 +671,9 @@ class SpaceMouseTeleop:
         return exp_rot(axis / n * min(tilt, self.cfg.level_rate * dt)) @ R
 
     def _print_hud(self):
+        print("[hud] " + "  ".join(self._hud_parts()))
+
+    def _hud_parts(self):
         parts = [f"{'LOCK' if self.locked else 'FREE'}{'/fine' if self.fine else ''}",
                  f"p={np.round(self.p, 3)}", f"yaw={self._yaw_deg():+.1f}"]
         if self.level_ctrl and self.level_ctrl.last_tilt_deg is not None:
@@ -711,7 +719,56 @@ class SpaceMouseTeleop:
             parts.append("YAW-LOCK")
         if self.path_rec is not None and self.path_rec["t"]:
             parts.append(f"REC drive from {self.path_rec['from']} {self.path_rec['t'][-1]-self.path_rec['t'][0]:.0f}s")
-        print("[hud] " + "  ".join(parts))
+        return parts
+
+    # ---- button panel (control_link, tools/gui_pc.py) ------------------------
+    def control_status(self):
+        """Snapshot for the button panel; runs on the link thread (reads only)."""
+        now = time.monotonic()
+        if now - self._stations_t > 2.0:
+            import stations as _stn  # noqa: WPS433
+            self._stations_cache, self._stations_t = _stn.list_stations(), now
+        busy = now - self._t_step > 0.3
+        rail = None
+        if self.rail is not None:
+            ok, why = self.rail.health()
+            rail = dict(line=self.rail.status_line(), up=ok, why=why, pos=self.rail.pos, busy=self.rail.busy())
+        vision = None
+        if self.camera is not None and getattr(self.camera, "health", None) is not None:
+            ok, why = self.camera.health()
+            vision = dict(up=ok, why=why)
+        rec = self.path_rec
+        return dict(
+            busy=busy, busy_what=(self._busy_what or "automatic move") if busy else None,
+            mode="LOCK" if self.locked else "FREE", fine=bool(self.fine), hold=bool(self.hold),
+            yaw_locked=bool(self.yaw_locked), level_frozen=bool(self.level_frozen),
+            p=[round(float(v), 4) for v in self.p], yaw=round(self._yaw_deg(), 1),
+            hud="  ".join(self._hud_parts()),
+            gripper=(self.gripper.status_line if self.gripper is not None and hasattr(self.gripper, "status_line")
+                     else None),
+            gripper_ok=self.gripper is not None, rail=rail, vision=vision, camera=self.camera is not None,
+            rec=(dict(src=rec["from"], s=round(rec["t"][-1] - rec["t"][0], 1) if rec["t"] else 0.0)
+                 if rec is not None else None),
+            recording=dict(path=self.path is not None, episode=self.episode is not None),
+            stations=list(self._stations_cache), last_station=getattr(self.last_station, "name", None),
+            digits=self._digit_buf, imu=self.imu is not None, imu_mode=self.imu_mode,
+            puck=bool(getattr(self.mouse, "connected", True)))
+
+    def control_pose(self):
+        """~20 Hz for the PC's 3D view: measured / commanded joints [rad] and world up (base frame)."""
+        return dict(q=[round(float(v), 4) for v in self.s.q_meas], qc=[round(float(v), 4) for v in self.s.q_cmd],
+                    up=[round(float(v), 4) for v in self.s.up])
+
+    def control_urgent(self, what):
+        """Link thread: actions that must work even while the loop is blocked."""
+        if what == "rail_stop":
+            if self.rail is None:
+                print("[teleop] no rail to stop")
+                return
+            self.rail.stop()
+            print("[teleop] rail STOP (button panel)")
+        else:
+            print(f"[control] unknown urgent action {what!r}")
 
     # ---- UI ----------------------------------------------------------------
     def _handle_buttons(self, buttons):
@@ -742,14 +799,16 @@ class SpaceMouseTeleop:
         self.go_back_to_station(hits[0])
 
     def _handle_keys(self):
-        if self.keys is None:
+        if self.keys is None and self.control is None:
             return
         if self._digit_buf and time.monotonic() - self._digit_t > 0.6:
             self._commit_digits()
-        k = self.keys.poll()
+        k = self.keys.poll() if self.keys is not None else None
+        if not k and self.control is not None:
+            k = self.control.poll()
         if not k:
             return
-        actions = {"l": self.toggle_lock, "s": self.resync, "p": self.save_point,
+        actions = {"l": self.toggle_lock, "S": self.resync, "p": self.save_point,
                    "t": self.save_station, "a": self.set_approach,
                    "r": lambda: self.toggle_record("path"), "e": lambda: self.toggle_record("episode"),
                    "g": self.gripper_toggle, "i": self.imu_set_level, "k": self.imu_fit_mount,
@@ -757,11 +816,18 @@ class SpaceMouseTeleop:
                    "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True),
-                   "x": self.rail_arm, "X": self.rail_stop}
+                   "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop}
         if self._rail_armed_t and k != "x":
             armed, self._rail_armed_t = time.monotonic() - self._rail_armed_t < 3.0, 0.0
-            if armed and k in "123":
-                self.rail_key(k)
+            if armed and k in "0123456789":
+                # a digit right after x is a rail key, never a tag id: with no rail (or a wrong digit)
+                # it must not send the arm to a station
+                if self.rail is None:
+                    print(f"[teleop] x{k}: no rail — ignored (the arm does not move)")
+                elif k in "123":
+                    self.rail_key(k)
+                else:
+                    print(f"[teleop] x{k}: rail sensors are 1 / 2 / 3 — ignored")
                 return
         if k in actions:
             actions[k]()
@@ -799,11 +865,11 @@ class SpaceMouseTeleop:
     # ---- rail -------------------------------------------------------------------
     def rail_arm(self):
         """x: the next key 1 / 2 / 3 (within 3 s) sends the rail to that photo sensor."""
+        self._rail_armed_t = time.monotonic()     # also with no rail: the digit after x is swallowed, not a tag id
         if self.rail is None:
             print("[teleop] no rail — start with --rail-listen HOST:PORT (Uno on the PC, tools/rail_pc.py) or --rail-port auto")
             return
-        self._rail_armed_t = time.monotonic()
-        print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3 (down end) within 3 s;  X = stop")
+        print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3 (down end) within 3 s;  s = stop")
 
     def rail_key(self, k):
         rec = self.path_rec
@@ -823,7 +889,7 @@ class SpaceMouseTeleop:
             ev = dict(i_s=len(rec["t"]), i_d=None, t_s=time.monotonic(), t_d=None, ok=True,
                       cmd=job["cmd"], **{"from": pos0, "to": job["target"]})
             rec.setdefault("rail_events", []).append(ev)
-        print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, X = stop" if job else "")
+        print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, s = stop" if job else "")
               + (f"  [recorded in the drive from {rec['from']}]" if ev is not None else ""))
 
     def rail_stop(self):
@@ -1065,7 +1131,7 @@ class SpaceMouseTeleop:
         if self.camera is not None and st.anchor is not None and not self._vision_ok(f"go back to {st.name} + align"):
             return
         if self.rail is not None and self.rail.busy():
-            print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or X to stop it")
+            print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or s to stop it")
             return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
         if self.last_station is not None and self.last_station.name != st.name:
@@ -1523,11 +1589,13 @@ class SpaceMouseTeleop:
         self.level_ctrl.reset()
 
     def _wizard_begin(self, what):
+        self._busy_what = what
         print(f"[teleop] {what}: the arm moves by itself — keep clear, puck is ignored")
         self.v[:] = 0.0
         self._fold_trim()
 
     def _wizard_end(self):
+        self._busy_what = None
         self.v[:] = 0.0
         self.s.hold(0.2)
 
@@ -1754,7 +1822,7 @@ class SpaceMouseTeleop:
         t0 = next_t = time.perf_counter()
         n = 0
         print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
-              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  s resync  q quit")
+              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  q quit")
         try:
             while not self.quit:
                 now = time.perf_counter()
@@ -1784,6 +1852,8 @@ class SpaceMouseTeleop:
                 self.gripper.close_driver()
             if self.rail is not None:
                 self.rail.close()                 # stops the rail if it is moving
+            if self.control is not None:
+                self.control.close()
             print(f"[teleop] stopped after {n} cycles, {self.s.n_ik_fail} IK rejections, "
                   f"{self.n_overrun} overruns (worst cycle start {self.late_max*1e3:.1f} ms late)")
             if self.camera is not None and hasattr(self.camera, "stats_line"):
@@ -1920,11 +1990,15 @@ def _parse():
     vg.add_argument("--vision-source", default="d405",
                     help="d405 (default) | synthetic (rendered tag, for dry runs) | COLOR.png[,DEPTH16.png]")
     vg.add_argument("--camera-fps", type=int, default=30, help="D405 frame rate (5/15/30 at 1280x720)")
-    rg = ap.add_argument_group("linear rail (Arduino Uno, photo sensors SW1..SW3; keys x1/x2/x3, X = stop)")
+    rg = ap.add_argument_group("linear rail (Arduino Uno, photo sensors SW1..SW3; keys x1/x2/x3, s = stop)")
     rg.add_argument("--rail-listen", metavar="HOST:PORT", default=None,
                     help="the Uno is on the PC: tools/rail_pc.py --jetson HOST:PORT connects here (e.g. 192.168.50.2:5811)")
     rg.add_argument("--rail-peer", metavar="IP", default=None, help="accept the rail PC only from this IP (default: --vision-peer)")
     rg.add_argument("--rail-port", metavar="DEV", default=None, help="the Uno is plugged in HERE: auto | /dev/ttyACMx")
+    cg = ap.add_argument_group("button panel (tools/gui_pc.py on the PC)")
+    cg.add_argument("--control-listen", metavar="HOST:PORT", default=None,
+                    help="accept the PC's button panel here (e.g. 192.168.50.2:5812); puck and terminal keys keep working")
+    cg.add_argument("--control-peer", metavar="IP", default=None, help="accept the panel only from this IP (default: --vision-peer)")
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true", help="replay the recorded drive as-is (sped up) instead of the smoothed version")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
@@ -1970,6 +2044,7 @@ class _Tee:
         import io  # noqa: WPS433
         self._out = sys.stdout
         self._f = io.open(path, "a", encoding="utf-8", buffering=1)
+        self.listener = None                      # control_link.ControlServer.push_log (button panel)
 
     def write(self, s):
         self._out.write(s)
@@ -1977,6 +2052,8 @@ class _Tee:
             self._f.write(s)
         except Exception:  # noqa: BLE001
             pass
+        if self.listener is not None:
+            self.listener(s)
 
     def flush(self):
         self._out.flush()
@@ -2142,6 +2219,18 @@ def main():
         if a.rail_listen or a.rail_port:
             import rail_remote  # noqa: WPS433
             tele.rail = rail_remote.open_rail(a.rail_listen, a.rail_port, peer=a.rail_peer or a.vision_peer)
+        if a.control_listen:
+            import control_link  # noqa: WPS433
+            from vision_link import parse_hostport  # noqa: WPS433
+            try:
+                tele.control = control_link.ControlServer(parse_hostport(a.control_listen, 5812),
+                                                          peer=a.control_peer or a.vision_peer,
+                                                          status_fn=tele.control_status, urgent_fn=tele.control_urgent,
+                                                          pose_fn=tele.control_pose)
+            except OSError as e:
+                raise SystemExit(f"--control-listen {a.control_listen}: {e} (another teleop still running? wrong IP?)")
+            if isinstance(sys.stdout, _Tee):
+                sys.stdout.listener = tele.control.push_log
         if a.free:
             tele.locked = False
         tele.pre_back, tele.pre_up = a.pre_back, a.pre_up

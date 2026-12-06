@@ -14,3 +14,4 @@ src/data/paths/*.npz
 backup/
 *.tar.gz
 *.bak
+assets/nero/

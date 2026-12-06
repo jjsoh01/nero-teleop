@@ -310,7 +310,7 @@ class _RailBase:
         self._send_stop()
         j = self._job
         if j is not None and not j["done"].is_set():
-            self._finish(j, False, "stopped (X)", pos=None)
+            self._finish(j, False, "stopped (s)", pos=None)
             self.pos = None                     # stopped between sensors (the next state report corrects it)
 
     def status_line(self):

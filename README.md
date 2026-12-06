@@ -30,10 +30,10 @@ python src/teleop/spacemouse_teleop.py --arm nero --can can0 --v-lin 0.05 --v-an
 잘못 밀면(det = -1 / 같은 축 두 번) 2 초 뒤 자동 재시도(최대 3회). 이후엔 저장된 매핑을 쓰고,
 다시 맞추려면 `--calib-mouse` 또는 실행 중 `m`. 건너뛰려면 `--no-calib-mouse`.
 
-**IMU 역할(현재 기본)**: `tools/start.sh` 는 `--imu auto --imu-loop` 로 띄우므로 LOCK 에서 IMU 실시간 수평 보정이 **켜져** 있습니다
+**IMU 역할**: `tools/start.sh` 기본은 `--imu auto --imu-checkpoint`(2026-12-06부터, 아래 체크포인트 모드). `--imu-loop` 를 주면 LOCK 에서 IMU 실시간 수평 보정이 **켜져** 있습니다
 (끄면 자세별 처짐으로 EE 각도가 1~3° 틀어짐). 단 픽앤플레이스 구간에서는 자동으로 **HELD**(멈춤): 스테이션 복귀·태그 정렬(hover 15 mm 위에서
 위치 잡기 — 카메라 보정만 동작) → `d` 하강 → `g` → `u` 상승까지 IMU 는 손대지 않고, `u` 로 올라오거나 퍽으로 hover 에서 4 cm 넘게 벗어나면
-다시 켜집니다(로그 `IMU leveling HELD / resumed`). `--no-imu-loop` 는 모니터·캘리브레이션만, `--imu-checkpoint` 는 체크포인트 방식.
+다시 켜집니다(로그 `IMU leveling HELD / resumed`). `--no-imu-loop` 는 모니터·캘리브레이션만, `--imu-checkpoint` 는 체크포인트 방식(기본).
 
 **자동 수평 보정(IMU LOCK) 테스트 순서** — IMU는 `--imu auto`로 찾음 (현재 `/dev/ttyUSB1`, 200 Hz)
 ```bash
@@ -121,7 +121,7 @@ python src/demo/run_demo.py --recipe src/data/recipes/pick_7_place_8.json --came
 - 기록은 `h`/`j` 와 다음 `h`/`j` 사이의 조작만 담고, 마지막 하강 구간은 잘라 hover 자세로 끝나게 다듬습니다. 태그가 안 보여 저장에
   실패하면 기록도 버려지니 `--hover-mm` 을 키워 다시.
 
-**IMU 수평 보정: 체크포인트 모드 (`--imu-checkpoint`)** — 운전 중 연속 루프 대신, 중요한 순간에만 한 번씩 수평을 맞추고 그 보정을 유지
+**IMU 수평 보정: 체크포인트 모드 (`--imu-checkpoint`, 기본)** — 운전 중 연속 루프 대신, 중요한 순간에만 한 번씩 수평을 맞추고 그 보정을 유지
 ```bash
 bash tools/start.sh --camera --view --xl430 --imu-checkpoint   # 스테이션 도착(hover)·리플레이 정렬 직후, d 직전에 각각 1회 레벨링
 # 키 L: 지금 자리에서 한 번 레벨링 (FREE 모드·루프 HELD 중에도 동작)
@@ -172,13 +172,13 @@ python tools/rail.py                 # 대화형: 포트를 계속 잡아 두어
 ```bash
 # 데스크톱 (시리얼 모니터 닫고):  ~/venv/bin/python tools/rail_pc.py --jetson 192.168.50.2:5811
 # Jetson:  bash tools/start.sh ... --rail-listen 192.168.50.2:5811 [--rail-peer 192.168.50.1]   (peer 기본 = --vision-peer)
-#  x 다음 1 / 2 / 3 (3 s 안에) : 레일을 SW1(위 끝) / SW2 / SW3(아래 끝)로 — 팔은 그동안 계속 조작 가능.   X : 레일 정지
+#  x 다음 1 / 2 / 3 (3 s 안에) : 레일을 SW1(위 끝) / SW2 / SW3(아래 끝)로 — 팔은 그동안 계속 조작 가능.   s (또는 X) : 레일 정지 (resync 는 S)
 #  t / h / j 로 저장하는 스테이션에 그 순간 레일 위치("rail": "SW2")가 같이 저장됨 (이동 중·센서 사이면 경고 후 없이 저장)
 #  팔이 레일 위에 있음: 경로 녹화 중(h/j 다음 ~ w/j) 누른 x 는 경로에 "그 지점"으로 기록됨.
 #   재생: 그 지점까지 팔 → 레일 출발 → 레일이 움직이던 동안의 팔 동작을 티칭 속도 그대로 → 레일 도착 대기 → 나머지.
 #   역방향 재생은 레일도 거꾸로(원래 센서로), 중간부터 시작하면 이미 지난 레일 이동은 팔이 움직이기 전에 먼저 끝냄.
 #   기록된 경로가 없는 복귀 / 녹화 밖에서 옮긴 레일: 레일을 먼저 스테이션 센서로(팔 정지) → 그다음 팔.
-#   녹화 중 레일 이동이 실패하거나 X 로 멈추면 그 경로는 재생 거부 → 다시 티칭. w 와 j 사이(녹화 안 됨)엔 레일을 옮기지 말 것.
+#   녹화 중 레일 이동이 실패하거나 s 로 멈추면 그 경로는 재생 거부 → 다시 티칭. w 와 j 사이(녹화 안 됨)엔 레일을 옮기지 말 것.
 #  HUD: "rail SW2" / "rail → SW3 12s" / "RAIL DOWN: 이유".  q 로 끝내거나 링크가 끊기면 레일 정지(PC가 s 전송)
 # 레시피 스텝: {"rail": "sw2"} (도착까지 대기, timeout 75 s) / {"rail": "d,3"} (시간 이동, 위치는 '모름'이 됨)
 #             "return" 스텝은 경로에 기록된 레일 이동을 그대로 재생(위와 같음).  run_demo.py 에도 --rail-listen / --rail-port
@@ -262,7 +262,8 @@ python src/teleop/spacemouse_teleop.py --sim --free                 # Isaac Sim 
 |---|---|
 | btn0 (hold) / `f` | fine mode ×0.2 |
 | btn1 / `l` | LOCK (roll/pitch 0, yaw only) ↔ FREE (6 DoF) |
-| SPACE / `s` / `q` | hold / resync target to the arm / quit |
+| SPACE / `S` / `q` | hold / resync target to the arm / quit |
+| `s` (또는 `X`) | 레일 정지 |
 | `p` | save point → `src/data/waypoints/sm_*.json` (nero_cli format) |
 | `t` | save **station** → `src/data/stations/st_NN.json` (pose + tag snapshot if seen) |
 | `a` | set the last station's **approach** = current pose (drive to the grasp pose first) |
@@ -447,6 +448,18 @@ bash tools/env_check.sh                         # 아래 항목 확인
 - **ArucoDetector**: `cv2.aruco.ArucoDetector`로 AprilTag 36h11 검출기 생성 가능 여부. 분산 모드에서 태그는 PC가 처리하므로 PC에서 `--pc`로 확인한다(Jetson에도 같은 opencv-contrib이 있으면 로컬 모드로 되돌릴 수 있음).
 
 FastSAM을 **Jetson에서** 돌리고 싶을 때만(분산 모드에선 불필요): `cat /etc/nv_tegra_release`, `dpkg-query -W nvidia-jetpack`로 JetPack 버전을 확인하고, NVIDIA가 그 JetPack용으로 배포한 PyTorch 휠 + 그에 맞춰 빌드한 torchvision을 설치한 뒤 `ultralytics`를 넣는다. 설치 후 `~/venv/bin/python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`가 `True`인지 확인 — pip가 PyPI의 일반 aarch64 torch로 바꿔 깔면 GPU를 못 쓴다.
+
+### B0. 조작 패널 (GUI, 권장) — 터미널 3개 대신 브라우저 한 화면
+```bash
+cd ~/nero-teleop && ~/venv/bin/python tools/gui_pc.py      # 데스크톱에서. 브라우저로 http://127.0.0.1:8765
+```
+- 화면 오른쪽 절반은 **실시간 3D 팔**: 텔레옵이 측정 관절각을 20 Hz로 보내고, AgileX 공식 URDF·STL(`agilexrobotics/agx_arm_urdf`, MIT)로 그린다(우리 MDH FK와 일치 확인). 명령 자세가 측정과 다르면 파란 반투명으로 겹쳐 보임. 처음 한 번 데스크톱에서 `bash tools/fetch_nero_urdf.sh`(→ `assets/nero/`, git 제외, ~11 MB). 마우스: 드래그 회전, 우클릭/Shift 드래그 이동, 휠 확대, 더블클릭 다시 맞춤.
+- 위 칸에서 옵션(카메라·그리퍼 힘·레일·IMU 모드·hover mm·추가 옵션) 고르고 **텔레옵 시작 → 비전 시작 → 레일 연결 시작**. 텔레옵은 ssh로 Jetson에서 `nohup`으로 뜨고(`--control-listen 192.168.50.2:5812` 자동 추가), 출력은 Jetson `src/data/logs/gui_teleop.out`. 패널을 닫아도 텔레옵은 계속 돈다 → "텔레옵 종료" 버튼(`q`)으로 끈다. vision_pc / rail_pc 는 패널 프로세스의 자식이라 패널을 끄면 같이 꺼진다(레일은 정지).
+- 버튼은 터미널 키와 똑같은 키를 보낸다(버튼에 키 표시). 스테이션 목록은 저장된 `pick_*`/`place_*` 에서 자동으로 생김 → 누르면 그 태그로 이동+정렬. 레일 SW1/2/3 버튼은 `x1`/`x2`/`x3`, **■ 레일 정지**는 팔이 자동으로 움직이는 중에도 바로 전달된다.
+- 팔이 자동으로 움직이는 동안(스테이션 이동·`d`·`u`·위저드)은 버튼이 잠기고, 그 사이 도착한 클릭은 나중에 실행되지 않고 버려진다(로그에 `ignored`). 패널은 자동 동작을 멈추지 못한다 — 급하면 팔 E-stop.
+- 퍽과 Jetson 터미널 키는 패널과 상관없이 그대로 동작. 링크가 끊겨도 팔은 영향 없음.
+- 터미널로 직접 띄운 텔레옵에 패널을 붙이려면 `--control-listen 192.168.50.2:5812` 를 붙여 실행(접속은 `--vision-peer`/`--control-peer` IP만).
+- ssh 비밀번호 없이 접속돼야 함(`ssh-copy-id 192.168.50.2`). `can0`이 내려가 있으면 start.sh 의 sudo가 비밀번호를 못 받으니 그땐 Jetson 터미널에서 한 번 `bash tools/start.sh` 로 올린다.
 
 ### B. 매번 실행 (순서대로)
 

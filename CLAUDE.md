@@ -15,11 +15,12 @@ AgileX Nero 7-DoF 팔을 SpaceMouse로 텔레옵하고, IMU 수평 유지 + Apri
 
 ## 실행
 ```bash
-bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liquid --speed 40 --imu auto --imu-loop
+bash tools/start.sh --camera --view --xl430        # 실전 기본: --free --liquid --speed 40 --imu auto --imu-checkpoint
 bash tools/start.sh --no-imu-loop                  # IMU 모니터만
-bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (키 L)
+bash tools/start.sh --imu-loop                     # 연속 실시간 레벨링 (예전 기본)
 ~/venv/bin/python src/teleop/spacemouse_teleop.py --arm nero --dry-run --setup /tmp/x/nero_setup.json   # 하드웨어 없이
-~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision tests.test_vision_distributed tests.test_rail_remote   # 코드 바꾼 뒤 항상
+~/venv/bin/python tests/test_nero_offline.py && ~/venv/bin/python -m unittest tests.test_plate_vision tests.test_vision_distributed tests.test_rail_remote tests.test_control_link   # 코드 바꾼 뒤 항상
+# 조작 패널: 데스크톱 ~/venv/bin/python tools/gui_pc.py → http://127.0.0.1:8765 (텔레옵·비전·레일 시작/버튼 전부)
 # 분산(선택): PC  tools/vision_pc.py --jetson 192.168.50.2:5810 --view   /  Jetson  bash tools/start.sh --camera --xl430 --vision-listen 192.168.50.2:5810
 ```
 픽앤플레이스 재생 순서: `2` → `d` → `g` → `u` → `1` → `d` → `g` → `u` → `2` (숫자 = 스테이션의 태그 번호).
@@ -33,14 +34,15 @@ bash tools/start.sh --imu-checkpoint               # 체크포인트 레벨링 (
 - `src/data/nero_setup.json` — 캘리브레이션(IMU 기준, 마운트, 카메라 외부파라미터, 마우스 매핑) + history. 손으로 고치지 말 것.
 - `src/data/stations/`, `recipes/`, `paths/` — 가르친 데이터 (git 포함). `logs/`, `reports/`, `*.npz`, `backup/` — git 제외.
 - `tools/rail.py` — 레일 CLI/대화형 (pyserial). 레일 처음 움직이는 테스트는 사용자가 옆에 있을 때.
-- 레일 연동(2026-12-05): `src/demo/rail_remote.py`(`UnoRail` 드라이버, Jetson `RailRemote`(`--rail-listen`, 포트 5811)/`RailLocal`(`--rail-port`), PC `RailRelay`) + `tools/rail_pc.py`(Uno가 데스크톱에 있을 때 중계). 키 `x`+1/2/3, `X` 정지. **팔이 레일 위에 있음**: 경로 녹화 중 레일 이동은 `rail_path.py`가 샘플 번호로 기록(`rail0`, `rail_events`)하고 재생 때 같은 지점에서 출발·그 구간 팔은 티칭 속도·도착 대기(사용자 결정: 시각 맞춘 동시 재생). 기록 없는 레일 차이는 레일 먼저(팔 정지). 스테이션 `rail` 필드. 펌웨어: 리셋 후 첫 명령 `Unknown`(→ 열자마자 `s` 프라이머), 센서 이동은 방향 필수(`u,swN`/`d,swN`), 상태 `위치: SWn|모름 | 정지 상태|이동 중`. 테스트 `tests/test_rail_remote.py`(가짜 Uno).
+- 레일 연동(2026-12-05): `src/demo/rail_remote.py`(`UnoRail` 드라이버, Jetson `RailRemote`(`--rail-listen`, 포트 5811)/`RailLocal`(`--rail-port`), PC `RailRelay`) + `tools/rail_pc.py`(Uno가 데스크톱에 있을 때 중계). 키 `x`+1/2/3, `s`(또는 `X`) 정지, resync는 `S`. **팔이 레일 위에 있음**: 경로 녹화 중 레일 이동은 `rail_path.py`가 샘플 번호로 기록(`rail0`, `rail_events`)하고 재생 때 같은 지점에서 출발·그 구간 팔은 티칭 속도·도착 대기(사용자 결정: 시각 맞춘 동시 재생). 기록 없는 레일 차이는 레일 먼저(팔 정지). 스테이션 `rail` 필드. 펌웨어: 리셋 후 첫 명령 `Unknown`(→ 열자마자 `s` 프라이머), 센서 이동은 방향 필수(`u,swN`/`d,swN`), 상태 `위치: SWn|모름 | 정지 상태|이동 중`. 테스트 `tests/test_rail_remote.py`(가짜 Uno).
+- 조작 패널(2026-12-06): `tools/gui_pc.py`(데스크톱, stdlib HTTP 127.0.0.1:8765 + `tools/gui/panel.html`; tkinter/Qt 없음) ↔ Jetson 텔레옵 `--control-listen HOST:5812`(`src/teleop/control_link.py`, JSON 줄). 버튼 = 터미널 키 그대로, 상태 4 Hz·로그 전달, 루프가 막혀 있던 동안 온 클릭은 버림(STALE 0.5 s), 레일 정지만 urgent(링크 스레드에서 즉시). 패널이 텔레옵을 ssh `nohup setsid`로 띄움. `x` 다음 숫자는 레일 없어도 태그 이동으로 넘어가지 않음. 테스트 `tests/test_control_link.py`. 오른쪽 절반 3D 뷰: `pose` 메시지(q/qc/up, 20 Hz) + `assets/nero/`(`tools/fetch_nero_urdf.sh`, agx_arm_urdf@680fa92, git 제외) URDF·STL을 순수 WebGL로 렌더 — URDF FK = MDH FK(검증됨). 데모: `gui_pc.py --demo`(프로그램 시작 버튼 막힘) + 로컬 `--dry-run --control-listen 127.0.0.1:5812`.
 - 그리퍼 `g`(물체 폭 없음) 출력은 `xl430_adapter.CLOSE_PWM_PCT` = 7 %(사용자 지정 2026-12-05, 10 %는 셌음; 예전엔 이동 출력 그대로라 너무 셌음).
 - `src/demo/plate_vision.py` — 투명 플레이트 림 검출(FastSAM 박스 프롬프트 + 림 평면 투영)로 픽 hover에서 XY/yaw 1회 보정. `--plate-model/--plate-pick-id/--plate-roi/--plate-rim-mm`, 키 `V`(원본 프레임 저장), `tools/plate_check.py`. `ultralytics`는 venv에 **아직 미설치**(torch 포함, 큼). 테스트 `tests/test_plate_vision.py`(unittest, 모델 불필요).
 - 분산 비전(2026-12-05): `src/demo/vision_remote.py`(Jetson: raw 획득·전송, `RemoteCameraWorker`, DepthGuard용 로컬 점군), `vision_node.py` + `tools/vision_pc.py`(PC: depth 정렬·태그·FastSAM), `vision_link.py`(프로토콜·numpy 정렬). PC가 credit 줄 때 최신 1프레임만, 결과는 Jetson 시각/ID 그대로 반환. 데이터 없음은 `vision_d405.NoView`(빈 dict + reason) — "태그 안 보임"과 구분, 정렬/서보 하강은 NoView면 멈춤. 캘리브레이션 정본은 Jetson. `requirements-jetson.txt`/`requirements-pc*.txt`, `tools/env_check.sh`(읽기 전용), `tools/udev/`.
 - `README.md` — 사용자용 상세 설명(한국어). 동작 바꾸면 해당 절도 같이 고침.
 
 ## 설계 원칙 (사용자 결정, 되돌리지 말 것)
-- IMU 실시간 루프는 기본 ON. 단 스테이션 복귀·태그 정렬·`d`·`g`·`u` 구간은 HELD (카메라 보정만), `u` 후 또는 hover에서 4 cm 벗어나면 자동 resume.
+- IMU 레벨링 기본은 **체크포인트 모드**(사용자 결정 2026-12-06; start.sh·패널 기본, hover 도착·`d` 직전 1회). 연속 루프는 `--imu-loop`. 연속 루프일 때 스테이션 복귀·태그 정렬·`d`·`g`·`u` 구간은 HELD (카메라 보정만), `u` 후 또는 hover에서 4 cm 벗어나면 자동 resume.
 - 모델 기반 관절 보정(sag/backlash 피드포워드)은 **금지** — 2026-12-01에 시도 후 제거함. 수평이 안 맞으면 체크포인트(`TeleopConfig.imu_cp_*`)나 루프 이득을 조정.
 - 토크 기반 충돌 감지 없음(cutoff 무용). DepthGuard는 depth가 없거나 0.5 s 넘게 오래되면 transit을 멈춤(조용히 건너뛰지 않음). 시작 시 IMU 재캘리브레이션 없음 — `i`로 저장한 기준을 그대로 씀.
 - 스테이션 복귀는 가르친 hover로 바로 가서 정렬 (`--pre-back/--pre-up` 기본 0). 플레이스→픽도 저장 경로를 역순 재생, 가장 가까운 경로점부터 시작.

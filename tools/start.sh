@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Bring can0 up (asks for sudo once if needed) and launch the Nero SpaceMouse teleop.
-#   bash tools/start.sh                       # default: --free --liquid --speed 40 --imu auto --imu-loop
+#   bash tools/start.sh                       # default: --free --liquid --speed 40 --imu auto --imu-checkpoint
 #   bash tools/start.sh --calib-mouse         # extra args are passed to spacemouse_teleop.py
 #   bash tools/start.sh --no-imu              # without the IMU
 #   bash tools/start.sh --no-imu-loop         # IMU only monitors / calibrates (no real-time leveling)
-#   bash tools/start.sh --imu-checkpoint      # leveling only at checkpoints instead of the continuous loop
+#   bash tools/start.sh --imu-loop            # continuous real-time leveling instead of the checkpoints
 set -e
 cd "$(dirname "$0")/.."
 CAN=${CAN:-can0}
@@ -31,13 +31,14 @@ fi
 echo "[start] $CAN up, arm talking"
 
 IMU="--imu auto"
-LOOP="--imu-loop"
+LOOP="--imu-checkpoint"                  # default since 2026-12-06 (was --imu-loop)
 ARGS=()
 for a in "$@"; do
   case "$a" in
     --no-imu) IMU=""; LOOP="" ;;
     --no-imu-loop) LOOP="" ;;
-    --imu-checkpoint) LOOP=""; ARGS+=("$a") ;;
+    --imu-checkpoint) LOOP="--imu-checkpoint" ;;
+    --imu-loop) LOOP="--imu-loop" ;;
     *) ARGS+=("$a") ;;
   esac
 done

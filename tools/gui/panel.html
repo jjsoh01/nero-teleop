@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Nero control</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --line:#2c3038; --text:#e6e8eb; --dim:#8b919c;
+          --ok:#3fb950; --bad:#f85149; --warn:#d29922; --acc:#4c8dff; --btn:#2a2f38; --btnh:#353b46; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, "Noto Sans KR", sans-serif;
+         height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+  header, #busy { flex:none; }
+  #split { flex:1; min-height:0; display:flex; }
+  #split > main { flex:1 1 50%; min-width:0; overflow:auto; align-content:start; }
+  #view { flex:1 1 50%; min-width:0; position:relative; border-left:1px solid var(--line); background:#0d0f12; }
+  #view canvas { width:100%; height:100%; display:block; cursor:grab; }
+  #view canvas:active { cursor:grabbing; }
+  #view-info { position:absolute; left:12px; top:10px; font:12px ui-monospace, monospace; color:var(--dim); pointer-events:none; white-space:pre; }
+  #view-msg { position:absolute; left:0; right:0; top:45%; text-align:center; color:var(--dim); pointer-events:none; }
+  #view-help { position:absolute; right:12px; bottom:10px; font-size:11px; color:#5c626c; pointer-events:none; }
+  @media (max-width: 1000px) { body { height:auto; overflow:auto; } #split { flex-direction:column; } #view { height:60vh; flex:none; border-left:none; } }
+  header { display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:99px; background:var(--panel); border:1px solid var(--line); font-size:13px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--dim); }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.warn { background:var(--warn); }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px 16px; }
+  @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  section h2 { font-size:13px; text-transform:none; color:var(--dim); margin:0 0 10px; font-weight:600; letter-spacing:.02em; }
+  .wide { grid-column: span 2; } .full { grid-column: 1 / -1; }
+  @media (max-width: 720px) { .wide { grid-column: auto; } }
+  .row { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; align-items:center; }
+  button { background:var(--btn); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 12px;
+           font:inherit; cursor:pointer; min-height:38px; }
+  button:hover:not(:disabled) { background:var(--btnh); }
+  button:disabled { opacity:.35; cursor:not-allowed; }
+  button kbd { font:11px ui-monospace, monospace; color:var(--dim); margin-left:6px; }
+  button.primary { border-color:var(--acc); }
+  button.on { background:#22406e; border-color:var(--acc); }
+  button.danger { border-color:#6e2a2a; }
+  button.stop { background:#5a1d1d; border-color:var(--bad); font-weight:700; }
+  button.big { min-width:64px; font-weight:600; }
+  .kv { display:grid; grid-template-columns: 90px 1fr; gap:3px 10px; font-size:13px; }
+  .kv div:nth-child(odd) { color:var(--dim); }
+  .mono { font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
+  .hud { font:12px ui-monospace, monospace; color:var(--dim); margin-top:8px; word-break:break-word; }
+  #busy { display:none; padding:8px 16px; background:#4d3b0a; color:#ffd479; font-weight:600; }
+  #log { height:260px; overflow:auto; font:12px/1.35 ui-monospace, monospace; background:#0f1114; border-radius:6px; padding:8px; white-space:pre-wrap; }
+  #log .gui { color:var(--acc); } #log .vision { color:#a5d6ff; } #log .rail { color:#d2a8ff; } #log .jetson { color:#ffa657; }
+  #log .err { color:var(--bad); }
+  label { font-size:13px; color:var(--dim); display:inline-flex; align-items:center; gap:4px; }
+  input[type=number], input[type=text], select { background:#0f1114; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 6px; font:inherit; }
+  input[type=number] { width:64px; }
+  .note { color:var(--dim); font-size:12px; margin:4px 0 0; }
+  .stations button { min-width:90px; }
+  .st { display:inline-flex; }
+  .st button.go { border-top-right-radius:0; border-bottom-right-radius:0; }
+  .st button.edit { border-left:none; border-top-left-radius:0; border-bottom-left-radius:0; min-width:0; padding:8px 8px; color:var(--dim); }
+  .group-title { font-size:12px; color:var(--dim); width:100%; margin-top:2px; }
+  details summary { cursor:pointer; color:var(--dim); font-size:13px; margin-bottom:8px; }
+  #toast { position:fixed; right:16px; bottom:16px; max-width:480px; background:#3b1a1a; border:1px solid var(--bad); padding:10px 14px; border-radius:8px; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nero control</h1>
+  <span class="pill"><span class="dot" id="d-teleop"></span>텔레옵 <span id="t-teleop" class="mono"></span></span>
+  <span class="pill"><span class="dot" id="d-link"></span>패널 연결</span>
+  <span class="pill"><span class="dot" id="d-vision"></span>비전 PC</span>
+  <span class="pill"><span class="dot" id="d-rail"></span>레일 PC</span>
+  <span class="pill"><span class="dot" id="d-puck"></span>퍽</span>
+  <span style="flex:1"></span>
+  <button class="stop" id="railstop" title="자동 동작 중에도 바로 전달됨">■ 레일 정지</button>
+</header>
+<div id="busy"></div>
+
+<div id="split">
+<main>
+  <!-- programs -->
+  <section class="wide">
+    <h2>프로그램</h2>
+    <div class="row">
+      <label><input type="checkbox" id="o-camera" checked> 카메라</label>
+      <label><input type="checkbox" id="o-xl430" checked> 그리퍼</label>
+      <label>힘 % <input type="number" id="o-force" value="7" step="0.5" min="1" max="30"></label>
+      <label><input type="checkbox" id="o-rail" checked> 레일</label>
+      <label>IMU <select id="o-imu">
+        <option value="checkpoint">체크포인트 (기본)</option>
+        <option value="loop">실시간 수평</option>
+        <option value="monitor">모니터만</option>
+        <option value="off">끔</option></select></label>
+      <label>hover mm <input type="number" id="o-hover" placeholder="15" step="5" min="5" max="120"></label>
+      <label>추가 옵션 <input type="text" id="o-extra" size="18" placeholder="--speed 40 ..."></label>
+    </div>
+    <div class="row">
+      <button class="primary" data-proc="teleop" data-act="start">텔레옵 시작 (Jetson)</button>
+      <button class="danger" data-proc="teleop" data-act="stop">텔레옵 종료</button>
+      <span style="width:12px"></span>
+      <button data-proc="vision" data-act="start">비전 시작</button>
+      <button data-proc="vision" data-act="stop">비전 종료</button>
+      <span style="width:12px"></span>
+      <button data-proc="rail" data-act="start">레일 연결 시작</button>
+      <button data-proc="rail" data-act="stop">레일 연결 종료</button>
+    </div>
+  </section>
+
+  <!-- status -->
+  <section>
+    <h2>상태</h2>
+    <div class="kv">
+      <div>모드</div><div id="s-mode" class="mono">—</div>
+      <div>위치 p</div><div id="s-p" class="mono">—</div>
+      <div>yaw</div><div id="s-yaw" class="mono">—</div>
+      <div>그리퍼</div><div id="s-grip" class="mono">—</div>
+      <div>레일</div><div id="s-rail" class="mono">—</div>
+      <div>비전</div><div id="s-vision" class="mono">—</div>
+      <div>녹화</div><div id="s-rec" class="mono">—</div>
+      <div>최근 스테이션</div><div id="s-last" class="mono">—</div>
+    </div>
+    <div class="hud" id="s-hud"></div>
+  </section>
+
+  <!-- replay -->
+  <section class="wide">
+    <h2>재생 — 스테이션으로 이동 → 내려가기 → 그리퍼 → 올리기</h2>
+    <div class="row stations" id="stations"><span class="note">텔레옵 연결 후 표시</span></div>
+    <div class="row">
+      <button class="big" data-k="d">⬇ 내려가기<kbd>d</kbd></button>
+      <button class="big" data-k="g">✊ 그리퍼<kbd>g</kbd></button>
+      <button class="big" data-k="u">⬆ 올리기<kbd>u</kbd></button>
+      <button data-k="b">최근 스테이션<kbd>b</kbd></button>
+      <button data-k="0">목록 출력<kbd>0</kbd></button>
+    </div>
+    <p class="note">예: 픽 30 → 내려가기 → 그리퍼 → 올리기 → 플레이스 → 내려가기 → 그리퍼 → 올리기 → 픽 30. 경로가 저장돼 있으면 레일도 함께 재생된다.</p>
+  </section>
+
+  <!-- rail -->
+  <section>
+    <h2>레일</h2>
+    <div class="row">
+      <button class="big" data-rail="1">SW1 (위 끝)</button>
+      <button class="big" data-rail="2">SW2</button>
+      <button class="big" data-rail="3">SW3 (아래 끝)</button>
+    </div>
+    <div class="row"><button class="stop" id="railstop2">■ 레일 정지</button></div>
+    <p class="note">위치 모름(?)이면 SW2 는 거부 — SW1 이나 SW3 부터. 정지하면 위치는 다시 모름.</p>
+  </section>
+
+  <!-- teach -->
+  <section class="wide">
+    <h2>티칭 — 픽 → 중간점 → 플레이스 → 중간점</h2>
+    <div class="row">
+      <button class="big primary" data-k="h">① 픽 저장 + 녹화<kbd>h</kbd></button>
+      <button class="big" data-k="w">② 중간점<kbd>w</kbd></button>
+      <button class="big primary" data-k="j">③ 플레이스 저장 + 녹화<kbd>j</kbd></button>
+      <button class="big" data-k="w">④ 중간점 (경로 완성)<kbd>w</kbd></button>
+    </div>
+    <div class="row">
+      <button data-k="t">스테이션만 저장<kbd>t</kbd></button>
+      <button data-k="a">approach = 지금 자세<kbd>a</kbd></button>
+    </div>
+    <p class="note">h/j 는 집는(끼운) 자세에서 누른다 — 15 mm 올라가 태그를 읽고 저장. 레일을 쓸 거면 h 전에 원하는 센서에 도착시켜 둘 것. j ~ ④ 사이엔 레일을 옮기지 말 것(녹화 안 됨).
+      태그가 안 보여 실패하면 hover mm 를 키워 다시 시작.</p>
+  </section>
+
+  <!-- arm -->
+  <section>
+    <h2>팔 / 그리퍼</h2>
+    <div class="row">
+      <button data-k="l" id="b-lock">LOCK / FREE<kbd>l</kbd></button>
+      <button data-k="f" id="b-fine">미세<kbd>f</kbd></button>
+      <button data-k="y" id="b-yaw">yaw 잠금<kbd>y</kbd></button>
+    </div>
+    <div class="row">
+      <button data-k="g">그리퍼 열기/잡기<kbd>g</kbd></button>
+      <button data-k="[">간격 −5<kbd>[</kbd></button>
+      <button data-k="]">간격 +5<kbd>]</kbd></button>
+    </div>
+    <div class="row">
+      <button data-k=",">팔꿈치 ◀<kbd>,</kbd></button>
+      <button data-k=".">팔꿈치 ▶<kbd>.</kbd></button>
+      <button data-k="S">resync<kbd>S</kbd></button>
+    </div>
+    <div class="row">
+      <button data-k="n">자세 기억<kbd>n</kbd></button>
+      <button data-k="N" data-confirm="저장한 선호 자세를 지울까?">자세 지움<kbd>N</kbd></button>
+    </div>
+  </section>
+
+  <!-- camera / record -->
+  <section>
+    <h2>카메라</h2>
+    <div class="row">
+      <button data-k="v">태그 보기<kbd>v</kbd></button>
+      <button data-k="V">프레임 저장<kbd>V</kbd></button>
+    </div>
+  </section>
+
+  <!-- calibration -->
+  <section>
+    <h2>캘리브레이션</h2>
+    <details>
+      <summary>열기 (설정 파일을 바꿈 — 필요할 때만)</summary>
+      <div class="row">
+        <button class="danger" data-k="i" data-confirm="툴이 평평하게 놓인 상태에서 IMU 수평 기준을 다시 저장할까?">IMU 수평 기준<kbd>i</kbd></button>
+        <button class="danger" data-k="k" data-confirm="IMU 마운트 위저드 — 팔이 스스로 움직인다. 시작할까?">IMU 마운트<kbd>k</kbd></button>
+      </div>
+      <div class="row">
+        <button class="danger" data-k="c" data-confirm="카메라 외부파라미터 위저드 — 팔이 스스로 움직인다. 시작할까?">카메라 피팅<kbd>c</kbd></button>
+        <button class="danger" data-k="m" data-confirm="마우스 매핑 위저드 — 팔이 스스로 움직이고 퍽을 밀어야 한다. 시작할까?">마우스 매핑<kbd>m</kbd></button>
+      </div>
+    </details>
+    <div class="row" style="margin-top:12px">
+      <button class="danger" data-k="q" data-confirm="텔레옵을 종료할까?">텔레옵 종료<kbd>q</kbd></button>
+    </div>
+  </section>
+
+  <!-- log -->
+  <section class="full">
+    <h2>로그 <label style="float:right"><input type="checkbox" id="autoscroll" checked> 자동 스크롤</label></h2>
+    <div id="log"></div>
+  </section>
+</main>
+<div id="view">
+  <canvas id="gl"></canvas>
+  <div id="view-info"></div>
+  <div id="view-msg">3D 모델 불러오는 중…</div>
+  <div id="view-help">드래그 회전 · 우클릭/Shift 드래그 이동 · 휠 확대 · 더블클릭 초기화</div>
+</div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = {}, st = null;
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 5000);
+}
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Nero": "1"}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (!j.ok) toast(j.msg || "실패");
+    return j;
+  } catch (e) { toast("패널 서버 연결 끊김 (tools/gui_pc.py 실행 중?)"); }
+}
+const keys = (k) => post("/api/keys", {keys: k});
+
+// ---- buttons
+document.querySelectorAll("[data-k]").forEach(b => b.addEventListener("click", () => {
+  if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
+  keys(b.dataset.k);
+}));
+document.querySelectorAll("[data-rail]").forEach(b => b.addEventListener("click", () => keys("x" + b.dataset.rail)));
+["railstop", "railstop2"].forEach(id => $(id).addEventListener("click", () => post("/api/urgent", {what: "rail_stop"})));
+
+const OPT_IDS = ["camera", "xl430", "force", "rail", "imu", "hover", "extra"];
+function loadOpts() {
+  const o = JSON.parse(localStorage.getItem("nero-opts2") || "{}");
+  OPT_IDS.forEach(k => { const el = $("o-" + k); if (!(k in o)) return; if (el.type === "checkbox") el.checked = o[k]; else el.value = o[k]; });
+}
+function readOpts() {
+  const o = {}; OPT_IDS.forEach(k => { const el = $("o-" + k); o[k] = el.type === "checkbox" ? el.checked : el.value; });
+  localStorage.setItem("nero-opts2", JSON.stringify(o));
+  return {camera: o.camera, xl430: o.xl430, force: o.force, rail: o.rail, imu: o.imu, hover_mm: o.hover, extra: o.extra};
+}
+loadOpts();
+document.querySelectorAll("[data-proc]").forEach(b => b.addEventListener("click", () => {
+  const name = b.dataset.proc, action = b.dataset.act;
+  if (name === "teleop" && action === "stop" && !confirm("Jetson 텔레옵을 종료할까?")) return;
+  post("/api/proc", {name, action, opts: name === "teleop" ? readOpts() : undefined});
+}));
+
+// ---- log
+const logEl = $("log");
+function addLog(src, line) {
+  const d = document.createElement("div");
+  d.className = src + (/(fail|error|refus|reject|not |DOWN|WARNING|ignored|거부|실패)/i.test(line) ? " err" : "");
+  d.textContent = (src === "teleop" ? "" : `[${src}] `) + line;
+  logEl.appendChild(d);
+  while (logEl.childNodes.length > 800) logEl.removeChild(logEl.firstChild);
+  if ($("autoscroll").checked) logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---- status
+function dot(id, v) { $(id).className = "dot " + (v === true ? "ok" : v === false ? "bad" : "warn"); }
+function render() {
+  dot("d-teleop", state.teleop); $("t-teleop").textContent = state.teleop === true ? "실행 중" : state.teleop === false ? "꺼짐" : "?";
+  dot("d-link", state.control === true); dot("d-vision", state.vision); dot("d-rail", state.rail);
+  const live = !!(state.control && st && !st.gone);
+  const busy = live && st.busy;
+  dot("d-puck", live ? st.puck : null);
+  $("busy").style.display = busy ? "block" : "none";
+  $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지는 바로 됨). 급하면 팔 E-stop.` : "";
+  document.querySelectorAll("[data-k],[data-rail]").forEach(b => b.disabled = !live || busy);
+  $("railstop").disabled = $("railstop2").disabled = !live || !(st && st.rail);
+  document.querySelectorAll("[data-rail]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
+  if (!live) {
+    ["s-mode","s-p","s-yaw","s-grip","s-rail","s-vision","s-rec","s-last"].forEach(id => $(id).textContent = "—");
+    $("s-hud").textContent = state.control ? "" : `패널 연결 안 됨: ${state.control_why || ""} — 텔레옵이 --control-listen 으로 실행 중인지 확인`;
+    return;
+  }
+  $("s-mode").textContent = st.mode + (st.fine ? " / 미세" : "") + (st.hold ? " / HOLD" : "") + (st.yaw_locked ? " / yaw잠금" : "") + (st.level_frozen ? " / IMU HELD" : "");
+  $("s-p").textContent = st.p ? st.p.map(v => v.toFixed(3)).join(", ") : "—";
+  $("s-yaw").textContent = st.yaw != null ? st.yaw.toFixed(1) + "°" : "—";
+  $("s-grip").textContent = st.gripper_ok ? (st.gripper || "") : "없음 (그리퍼 옵션 꺼짐)";
+  $("s-rail").textContent = st.rail ? st.rail.line : "없음 (레일 옵션 꺼짐)";
+  $("s-vision").textContent = !st.camera ? "카메라 꺼짐" : st.vision ? (st.vision.up ? "OK" : "DOWN: " + st.vision.why) : "—";
+  $("s-rec").textContent = st.rec ? `경로 녹화 중 (${st.rec.src}부터 ${st.rec.s}s)` : (st.recording.path ? "r 녹화 중" : st.recording.episode ? "e 녹화 중" : "—");
+  $("s-last").textContent = st.last_station || "—";
+  $("s-hud").textContent = "";
+  $("b-lock").textContent = ""; $("b-lock").append(st.mode === "LOCK" ? "LOCK → FREE" : "FREE → LOCK"); $("b-lock").insertAdjacentHTML("beforeend", "<kbd>l</kbd>");
+  $("b-fine").classList.toggle("on", !!st.fine); $("b-yaw").classList.toggle("on", !!st.yaw_locked);
+  renderStations(st.stations || []);
+}
+let lastStations = "", labels = {};
+async function editLabel(n) {
+  const v = prompt(`${n} 버튼 이름 (비우면 기본 이름)`, labels[n] || "");
+  if (v === null) return;
+  const j = await post("/api/label", {name: n, label: v.trim()});
+  if (j && j.ok) { labels = j.labels; lastStations = ""; render(); }
+}
+function renderStations(names) {
+  const key = names.join(",");
+  if (key === lastStations) return; lastStations = key;
+  const box = $("stations"); box.innerHTML = "";
+  const groups = {pick: "픽", place: "플레이스", st: "기타"};
+  Object.keys(groups).forEach(g => {
+    const list = names.filter(n => n.split("_")[0] === g);
+    if (!list.length) return;
+    const t = document.createElement("div"); t.className = "group-title"; t.textContent = groups[g]; box.appendChild(t);
+    list.forEach(n => {
+      const id = n.split("_").pop();
+      const wrap = document.createElement("span"); wrap.className = "st";
+      const b = document.createElement("button");
+      b.className = "big go"; b.dataset.k = id + "\r";
+      b.textContent = labels[n] || n; b.insertAdjacentHTML("beforeend", `<kbd>${id}</kbd>`);
+      b.title = `${n}: 태그 ${id} 스테이션으로 이동 + 정렬`;
+      b.addEventListener("click", () => keys(id + "\r"));
+      const e = document.createElement("button");
+      e.className = "edit"; e.textContent = "✎"; e.title = "버튼 이름 바꾸기";
+      e.addEventListener("click", () => editLabel(n));
+      wrap.append(b, e); box.appendChild(wrap);
+    });
+  });
+  if (!names.length) box.innerHTML = '<span class="note">저장된 스테이션 없음 — 티칭부터</span>';
+  render();
+}
+
+// ---- events
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.t === "log") addLog(m.src || "teleop", m.line);
+    else if (m.t === "status") { st = m; render(); if (m.gone && view) view.pose(null); }
+    else if (m.t === "pose") { if (view) view.pose(m); }
+    else if (m.t === "state") { state = m; if (JSON.stringify(m.labels || {}) !== JSON.stringify(labels)) { labels = m.labels || {}; lastStations = ""; } render(); }
+    else if (m.t === "reject") { toast(`'${m.keys}' 실행 안 됨: ${m.why}`); addLog("gui", `rejected ${JSON.stringify(m.keys)}: ${m.why}`); }
+  };
+  es.onerror = () => { state = {}; render(); };
+}
+// ---- 3D view (URDF + STL, plain WebGL)
+const view = (() => {
+  const cv = $("gl"), msg = $("view-msg"), info = $("view-info");
+  const gl = cv.getContext("webgl", {antialias: true, preserveDrawingBuffer: true});   // we redraw only on change
+  if (!gl) { msg.textContent = "이 브라우저는 WebGL 을 못 씀"; return null; }
+  // row-major 4x4 helpers
+  const I = () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const mul = (a, b) => { const c = new Array(16).fill(0);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let v = 0; for (let k = 0; k < 4; k++) v += a[i*4+k] * b[k*4+j]; c[i*4+j] = v; } return c; };
+  const fromRt = (R, t) => [R[0],R[1],R[2],t[0], R[3],R[4],R[5],t[1], R[6],R[7],R[8],t[2], 0,0,0,1];
+  const rpyR = (r, p, y) => { const cr=Math.cos(r), sr=Math.sin(r), cp=Math.cos(p), sp=Math.sin(p), cy=Math.cos(y), sy=Math.sin(y);
+    return [cy*cp, cy*sp*sr - sy*cr, cy*sp*cr + sy*sr,  sy*cp, sy*sp*sr + cy*cr, sy*sp*cr - cy*sr,  -sp, cp*sr, cp*cr]; };
+  const axR = (a, th) => { const n = Math.hypot(a[0],a[1],a[2]) || 1, x=a[0]/n, y=a[1]/n, z=a[2]/n, c=Math.cos(th), s=Math.sin(th), C=1-c;
+    return [c+x*x*C, x*y*C-z*s, x*z*C+y*s,  y*x*C+z*s, c+y*y*C, y*z*C-x*s,  z*x*C-y*s, z*y*C+x*s, c+z*z*C]; };
+  const T = (m) => new Float32Array([m[0],m[4],m[8],m[12], m[1],m[5],m[9],m[13], m[2],m[6],m[10],m[14], m[3],m[7],m[11],m[15]]);
+  const sub = (a,b) => [a[0]-b[0],a[1]-b[1],a[2]-b[2]], dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const norm = (a) => { const n = Math.hypot(a[0],a[1],a[2]) || 1; return [a[0]/n,a[1]/n,a[2]/n]; };
+  const persp = (fy, asp, n, f) => { const t = 1/Math.tan(fy/2); return [t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),2*f*n/(n-f), 0,0,-1,0]; };
+  const lookAt = (e, c, up) => { const f = norm(sub(c,e)), s = norm(cross(f,up)), u = cross(s,f);
+    return [s[0],s[1],s[2],-dot(s,e), u[0],u[1],u[2],-dot(u,e), -f[0],-f[1],-f[2],dot(f,e), 0,0,0,1]; };
+
+  const sh = (type, src) => { const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, `attribute vec3 p; attribute vec3 n; uniform mat4 M, VP; varying vec3 vn, vw;
+    void main(){ vec4 w = M * vec4(p, 1.0); vw = w.xyz; vn = mat3(M) * n; gl_Position = VP * w; }`));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `precision mediump float; varying vec3 vn, vw; uniform vec4 col; uniform vec3 eye; uniform float lit;
+    void main(){ if (lit < 0.5) { gl_FragColor = col; return; }
+      vec3 N = normalize(vn), E = normalize(eye - vw); if (dot(N, E) < 0.0) N = -N;
+      vec3 L1 = normalize(vec3(0.4, 0.3, 1.0)), L2 = normalize(vec3(-0.6, -0.5, 0.2));
+      float d = max(dot(N, L1), 0.0) * 0.75 + max(dot(N, L2), 0.0) * 0.25;
+      float s = pow(max(dot(N, normalize(L1 + E)), 0.0), 40.0);
+      gl_FragColor = vec4(col.rgb * (0.28 + 0.72 * d) + vec3(0.18) * s, col.a); }`));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const A = {p: gl.getAttribLocation(prog, "p"), n: gl.getAttribLocation(prog, "n")};
+  const U = {}; ["M","VP","col","eye","lit"].forEach(k => U[k] = gl.getUniformLocation(prog, k));
+  gl.enable(gl.DEPTH_TEST); gl.clearColor(0.05, 0.06, 0.07, 1);
+
+  const buf = (arr) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; };
+  const zeroN = buf(new Float32Array([0,0,1]));
+  function draw(obj, M, col, lit, mode) {
+    gl.uniformMatrix4fv(U.M, false, T(M)); gl.uniform4fv(U.col, col); gl.uniform1f(U.lit, lit);
+    gl.bindBuffer(gl.ARRAY_BUFFER, obj.pb); gl.enableVertexAttribArray(A.p); gl.vertexAttribPointer(A.p, 3, gl.FLOAT, false, 0, 0);
+    if (obj.nb) { gl.bindBuffer(gl.ARRAY_BUFFER, obj.nb); gl.enableVertexAttribArray(A.n); gl.vertexAttribPointer(A.n, 3, gl.FLOAT, false, 0, 0); }
+    else { gl.disableVertexAttribArray(A.n); gl.vertexAttrib3f(A.n, 0, 0, 1); }
+    gl.drawArrays(mode, 0, obj.count);
+  }
+  function stl(ab) {
+    const dv = new DataView(ab), n = dv.getUint32(80, true);
+    if (ab.byteLength !== 84 + 50 * n) throw new Error("not a binary STL");
+    const P = new Float32Array(n * 9), N = new Float32Array(n * 9);
+    for (let i = 0; i < n; i++) {
+      const o = 84 + 50 * i + 12;
+      for (let k = 0; k < 9; k++) P[i*9+k] = dv.getFloat32(o + 4*k, true);
+      const a = [P[i*9],P[i*9+1],P[i*9+2]], b = [P[i*9+3],P[i*9+4],P[i*9+5]], c = [P[i*9+6],P[i*9+7],P[i*9+8]];
+      const nn = norm(cross(sub(b,a), sub(c,a)));
+      for (let v = 0; v < 3; v++) N.set(nn, i*9 + v*3);
+    }
+    return {pb: buf(P), nb: buf(N), count: n * 3};
+  }
+  function lines(pts) { return {pb: buf(new Float32Array(pts)), count: pts.length / 3}; }
+
+  // robot
+  let links = {}, joints = [], root = null, nq = 0, ready = false;
+  const originT = (el) => { if (!el) return I(); const xyz = (el.getAttribute("xyz") || "0 0 0").trim().split(/\s+/).map(Number);
+    const r = (el.getAttribute("rpy") || "0 0 0").trim().split(/\s+/).map(Number); return fromRt(rpyR(r[0], r[1], r[2]), xyz); };
+  async function load() {
+    const r = await fetch("/nero/urdf/nero_description.urdf");
+    if (!r.ok) throw new Error("모델 파일 없음 — 데스크톱에서 bash tools/fetch_nero_urdf.sh 실행 후 새로고침");
+    const doc = new DOMParser().parseFromString(await r.text(), "text/xml");
+    const children = new Set();
+    doc.querySelectorAll("robot > joint").forEach(j => {
+      const g = (t) => j.querySelector(t);
+      const jt = {name: j.getAttribute("name"), type: j.getAttribute("type"), parent: g("parent").getAttribute("link"),
+                  child: g("child").getAttribute("link"), T: originT(g("origin")),
+                  axis: g("axis") ? g("axis").getAttribute("xyz").trim().split(/\s+/).map(Number) : [0,0,1], qi: -1};
+      if (jt.type === "revolute" || jt.type === "continuous") jt.qi = nq++;
+      joints.push(jt); children.add(jt.child);
+    });
+    const jobs = [];
+    doc.querySelectorAll("robot > link").forEach(l => {
+      const name = l.getAttribute("name"); links[name] = {name};
+      if (!children.has(name)) root = name;
+      const geo = [...l.querySelectorAll("visual, collision")].find(e => { const m = e.querySelector("mesh"); return m && /\.stl$/i.test(m.getAttribute("filename")); });
+      if (!geo) return;
+      const file = geo.querySelector("mesh").getAttribute("filename").split("/").pop();
+      links[name].Tv = originT(geo.querySelector("origin"));
+      jobs.push(fetch("/nero/meshes/" + file).then(x => { if (!x.ok) throw new Error("메시 없음: " + file); return x.arrayBuffer(); })
+                .then(ab => { links[name].mesh = stl(ab); }));
+    });
+    await Promise.all(jobs);
+    ready = true; msg.textContent = ""; dirty = true;
+  }
+
+  // scene: world up (setup "up", base frame) → screen up (+Z)
+  let W = I(), upKey = "";
+  function setUp(up) {
+    const k = up.join(","); if (k === upKey) return; upKey = k;
+    const u = norm(up), z = [0,0,1], ax = cross(u, z), s = Math.hypot(...ax), c = dot(u, z);
+    W = s < 1e-6 ? (c > 0 ? I() : fromRt(axR([1,0,0], Math.PI), [0,0,0])) : fromRt(axR(ax, Math.atan2(s, c)), [0,0,0]);
+    dirty = true;
+  }
+  function fk(q) {
+    const out = {}; out[root] = W;
+    const rec = (name) => joints.filter(j => j.parent === name).forEach(j => {
+      let M = mul(out[name], j.T);
+      if (j.qi >= 0) M = mul(M, fromRt(axR(j.axis, q[j.qi] || 0), [0,0,0]));
+      out[j.child] = M; rec(j.child);
+    });
+    rec(root); return out;
+  }
+  const grid = (() => { const p = [], h = 0.8, st = 0.1; for (let x = -h; x <= h + 1e-9; x += st) { p.push(x,-h,0, x,h,0, -h,x,0, h,x,0); } return lines(p); })();
+  const axes = {x: lines([0,0,0, 0.08,0,0]), y: lines([0,0,0, 0,0.08,0]), z: lines([0,0,0, 0,0,0.08])};
+
+  // camera
+  let cam0 = {yaw: -2.3, pitch: 0.42, dist: 1.5, target: [0, 0, 0.25]}, gridZ = 0, fitted = false;
+  let cam = JSON.parse(JSON.stringify(cam0)), dirty = true;
+  function fit() {                      // frame the arm as it stands now; floor grid just below it
+    const Tm = fk(qd || []), pts = Object.values(Tm).map(M => [M[3], M[7], M[11]]);
+    const lo = [0,1,2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0,1,2].map(i => Math.max(...pts.map(p => p[i])));
+    cam0 = {yaw: -2.3, pitch: 0.42, dist: Math.max(0.8, 2.2 * Math.hypot(hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2])),
+            target: [0,1,2].map(i => (lo[i] + hi[i]) / 2)};
+    gridZ = lo[2] - 0.12; cam = JSON.parse(JSON.stringify(cam0)); fitted = true; dirty = true;
+  }
+  let drag = null;
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  cv.addEventListener("mousedown", e => { drag = {x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey}; });
+  window.addEventListener("mouseup", () => drag = null);
+  window.addEventListener("mousemove", e => {
+    if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) {
+      const f = norm([Math.cos(cam.pitch)*Math.cos(cam.yaw), Math.cos(cam.pitch)*Math.sin(cam.yaw), Math.sin(cam.pitch)]);
+      const s = norm(cross(f, [0,0,1])), u = cross(s, f), k = cam.dist * 0.0015;
+      for (let i = 0; i < 3; i++) cam.target[i] += (s[i] * dx - u[i] * dy) * k;   // drag the scene with the mouse
+    } else { cam.yaw -= dx * 0.008; cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.008)); }
+    dirty = true;
+  });
+  cv.addEventListener("wheel", e => { e.preventDefault(); cam.dist = Math.max(0.2, Math.min(6, cam.dist * Math.exp(e.deltaY * 0.001))); dirty = true; }, {passive: false});
+  cv.addEventListener("dblclick", () => { if (ready) fit(); else { cam = JSON.parse(JSON.stringify(cam0)); dirty = true; } });
+
+  // pose
+  let q = null, qc = null, qd = null, tPose = 0, live = false;
+  function pose(m) {
+    if (!m) { live = false; dirty = true; return; }
+    q = m.q; qc = m.qc; tPose = performance.now(); if (m.up) setUp(m.up);
+    if (!qd) qd = q.slice();
+    live = true; dirty = true;
+  }
+  const deg = (v) => (v * 180 / Math.PI).toFixed(1).padStart(6);
+
+  let tPrev = performance.now();
+  function frame(t) {
+    requestAnimationFrame(frame);
+    try { paint(t); } catch (err) { msg.textContent = "3D 오류: " + err.message; }
+  }
+  function paint(t) {
+    const dt = Math.min(0.1, (t - tPrev) / 1000); tPrev = t;
+    if (live && t - tPose > 1500) { live = false; dirty = true; }
+    let moving = false;
+    if (q && qd) for (let i = 0; i < q.length; i++) { const e = q[i] - qd[i]; if (Math.abs(e) > 1e-4) { qd[i] += e * Math.min(1, dt * 18); moving = true; } }
+    const w = Math.round(cv.clientWidth * devicePixelRatio), h = Math.round(cv.clientHeight * devicePixelRatio);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; dirty = true; }
+    if (!dirty && !moving) return;
+    dirty = false;
+    gl.viewport(0, 0, w, h); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const e = [cam.target[0] + cam.dist*Math.cos(cam.pitch)*Math.cos(cam.yaw), cam.target[1] + cam.dist*Math.cos(cam.pitch)*Math.sin(cam.yaw),
+               cam.target[2] + cam.dist*Math.sin(cam.pitch)];
+    gl.uniformMatrix4fv(U.VP, false, T(mul(persp(0.75, w / Math.max(h, 1), 0.02, 50), lookAt(e, cam.target, [0,0,1]))));
+    gl.uniform3fv(U.eye, e);
+    if (ready && qd && !fitted) fit();
+    draw(grid, [1,0,0,cam.target[0], 0,1,0,cam.target[1], 0,0,1,gridZ, 0,0,0,1], [0.22, 0.24, 0.28, 1], 0, gl.LINES);
+    if (!ready) return;
+    draw(axes.x, W, [0.9,0.3,0.3,1], 0, gl.LINES); draw(axes.y, W, [0.3,0.85,0.4,1], 0, gl.LINES); draw(axes.z, W, [0.35,0.55,1,1], 0, gl.LINES);
+    const solid = live ? [0.80, 0.80, 0.78, 1] : [0.38, 0.39, 0.41, 1];
+    const Tm = fk(qd || []);
+    Object.values(links).forEach(l => { if (l.mesh) draw(l.mesh, mul(Tm[l.name], l.Tv), solid, 1, gl.TRIANGLES); });
+    if (live && qc && q && qc.some((v, i) => Math.abs(v - q[i]) > 0.02)) {        // commanded pose differs: ghost
+      const Tc = fk(qc);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+      Object.values(links).forEach(l => { if (l.mesh) draw(l.mesh, mul(Tc[l.name], l.Tv), [0.3, 0.6, 1, 0.22], 1, gl.TRIANGLES); });
+      gl.depthMask(true); gl.disable(gl.BLEND);
+    }
+    info.textContent = (live ? "실시간 (측정 관절각)" : q ? "멈춤 — 마지막 수신 자세" : "텔레옵 연결 대기") +
+      (q ? "\n" + q.map((v, i) => `j${i+1} ${deg(v)}°`).join("\n") : "") +
+      (live && qc && q && qc.some((v, i) => Math.abs(v - q[i]) > 0.02) ? "\n파란 반투명 = 명령 자세" : "");
+  }
+  load().catch(err => { msg.textContent = "3D 모델: " + err.message; });
+  requestAnimationFrame(frame);
+  return {pose};
+})();
+
+connect();
+render();
+</script>
+</body>
+</html>
