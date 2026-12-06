@@ -453,6 +453,7 @@ FastSAM을 **Jetson에서** 돌리고 싶을 때만(분산 모드에선 불필�
 ```bash
 cd ~/nero-teleop && ~/venv/bin/python tools/gui_pc.py      # 데스크톱에서. 브라우저로 http://127.0.0.1:8765
 ```
+- 왼쪽 아래 절반은 **손목 카메라**: 패널이 `vision_pc.py --stream 127.0.0.1:8766` 으로 띄워, 태그·플레이트 윤곽·텔레옵 안내가 그려진 화면을 MJPEG(≤12 fps, 960 px)로 보여준다. 보는 사람이 있을 때만 별도 스레드에서 그리고 인코딩해서 비전 처리 속도엔 영향 없음. 예전 cv2 창도 같이 띄우려면 `tools/gui_pc.py --vision-window`.
 - 화면 오른쪽 절반은 **실시간 3D 팔**: 텔레옵이 측정 관절각을 20 Hz로 보내고, AgileX 공식 URDF·STL(`agilexrobotics/agx_arm_urdf`, MIT)로 그린다(우리 MDH FK와 일치 확인). 명령 자세가 측정과 다르면 파란 반투명으로 겹쳐 보임. 처음 한 번 데스크톱에서 `bash tools/fetch_nero_urdf.sh`(→ `assets/nero/`, git 제외, ~11 MB). 마우스: 드래그 회전, 우클릭/Shift 드래그 이동, 휠 확대, 더블클릭 다시 맞춤.
 - 위 칸에서 옵션(카메라·그리퍼 힘·레일·IMU 모드·hover mm·추가 옵션) 고르고 **텔레옵 시작 → 비전 시작 → 레일 연결 시작**. 텔레옵은 ssh로 Jetson에서 `nohup`으로 뜨고(`--control-listen 192.168.50.2:5812` 자동 추가), 출력은 Jetson `src/data/logs/gui_teleop.out`. 패널을 닫아도 텔레옵은 계속 돈다 → "텔레옵 종료" 버튼(`q`)으로 끈다. vision_pc / rail_pc 는 패널 프로세스의 자식이라 패널을 끄면 같이 꺼진다(레일은 정지).
 - 버튼은 터미널 키와 똑같은 키를 보낸다(버튼에 키 표시). 스테이션 목록은 저장된 `pick_*`/`place_*` 에서 자동으로 생김 → 누르면 그 태그로 이동+정렬. 레일 SW1/2/3 버튼은 `x1`/`x2`/`x3`, **■ 레일 정지**는 팔이 자동으로 움직이는 중에도 바로 전달된다.

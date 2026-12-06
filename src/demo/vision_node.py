@@ -28,7 +28,7 @@ import vision_link as vl  # noqa: E402
 
 class VisionNode:
     def __init__(self, jetson, plate_detector=None, plate_model_name=None, plate_device=None, view=False,
-                 rotate=180, save_dir=None, debug_delay=0.0, link_timeout=6.0, log=print):
+                 rotate=180, save_dir=None, debug_delay=0.0, link_timeout=6.0, log=print, stream=None):
         self.addr = vl.parse_hostport(jetson)
         self.plate, self.plate_model_name, self.plate_device = plate_detector, plate_model_name, plate_device
         self.view, self.rotate, self.save_dir = view, rotate, save_dir
@@ -38,6 +38,9 @@ class VisionNode:
         self.last = {}
         self._fps_t = []
         self._window = "D405 tags (PC)"
+        self.stream = None
+        if stream:
+            self.stream = MjpegStream(vl.parse_hostport(stream, 8766), self._annotate, log=log)
 
     # ------------------------------------------------------------------ main loop
     def run(self, once=False):
@@ -90,6 +93,10 @@ class VisionNode:
             vl.send_msg(sock, result)
             vl.send_msg(sock, dict(type="ready"))           # credit for the NEXT (newest) frame
             self.n_frames += 1
+            now = time.monotonic()
+            self._fps_t = [t for t in self._fps_t if now - t < 2.0] + [now]
+            if self.stream is not None:
+                self.stream.offer(color, tags, quad, hdr, result)
             if self.view:
                 self._show(color, tags, quad, hdr, result)
 
@@ -128,20 +135,7 @@ class VisionNode:
     # ------------------------------------------------------------------ window
     def _show(self, color, tags, quad, hdr, result):
         import cv2  # noqa: WPS433
-        from vision_d405 import draw_tags  # noqa: WPS433
-        now = time.monotonic()
-        self._fps_t = [t for t in self._fps_t if now - t < 2.0] + [now]
-        fps = (len(self._fps_t) - 1) / (self._fps_t[-1] - self._fps_t[0]) if len(self._fps_t) > 1 else 0.0
-        img = color.copy()
-        if quad is not None:
-            cv2.polylines(img, [np.rint(np.asarray(quad)).astype(int)], True, (255, 0, 255), 2)
-        if hdr.get("plate") and result.get("plate", {}).get("error"):
-            hdr.setdefault("overlay", []).append(f"plate: {result['plate']['error']}")
-        ms = result["ms"]
-        lines = [f"PC {fps:.0f} fps  frame {hdr['id']}  align {ms['align']:.0f} ms  tags {ms['tags']:.0f} ms"
-                 + (f"  plate {ms['plate']:.0f} ms" if hdr.get("plate") else "")
-                 + f"  tags: {', '.join(str(k) for k in sorted(tags)) or 'none'}"] + list(hdr.get("overlay") or [])
-        cv2.imshow(self._window, draw_tags(img, tags, self.c_intr, self.det.size_for, self.rotate, lines, cv2=cv2))
+        cv2.imshow(self._window, self._annotate(color, tags, quad, hdr, result))
         k = cv2.waitKey(1) & 0xFF
         if k == ord("s"):
             d = self.save_dir or os.path.join(_SRC, "data", "logs")
@@ -150,3 +144,104 @@ class VisionNode:
             print(f"[vision-pc] {path}" if cv2.imwrite(path, color) else "[vision-pc] save failed")
         elif k == ord("q"):
             self.stop = True
+
+    def _annotate(self, color, tags, quad, hdr, result):
+        """Colour frame with tags, plate outline and the teleop's overlay lines (window and stream)."""
+        import cv2  # noqa: WPS433
+        from vision_d405 import draw_tags  # noqa: WPS433
+        ft = list(self._fps_t)                           # result fps, counted in the vision loop
+        fps = (len(ft) - 1) / (ft[-1] - ft[0]) if len(ft) > 1 else 0.0
+        img = color.copy()
+        if quad is not None:
+            cv2.polylines(img, [np.rint(np.asarray(quad)).astype(int)], True, (255, 0, 255), 2)
+        extra = [f"plate: {result['plate']['error']}"] if hdr.get("plate") and (result.get("plate") or {}).get("error") else []
+        ms = result["ms"]
+        lines = [f"PC {fps:.0f} fps  frame {hdr['id']}  align {ms['align']:.0f} ms  tags {ms['tags']:.0f} ms"
+                 + (f"  plate {ms['plate']:.0f} ms" if hdr.get("plate") else "")
+                 + f"  tags: {', '.join(str(k) for k in sorted(tags)) or 'none'}"] + list(hdr.get("overlay") or []) + extra
+        return draw_tags(img, tags, self.c_intr, self.det.size_for, self.rotate, lines, cv2=cv2)
+
+
+class MjpegStream:
+    """The annotated camera view as MJPEG on http://HOST:PORT/stream (the button panel shows it).
+    Drawing and JPEG encoding run on their own thread, only while someone watches, at most max_fps,
+    newest frame only — the vision loop just drops a reference in a slot."""
+
+    def __init__(self, addr, annotate, log=print, max_fps=12.0, width=960, quality=80):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: WPS433
+        import threading  # noqa: WPS433
+        self.annotate, self.log, self.period, self.width, self.quality = annotate, log, 1.0 / max_fps, width, quality
+        self._slot, self._jpeg, self._seq, self.viewers = None, None, 0, 0
+        self._cv = threading.Condition()
+        stream = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.split("?")[0] != "/stream":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                seq = -1
+                with stream._cv:
+                    stream.viewers += 1
+                    stream._cv.notify_all()
+                try:
+                    while True:
+                        with stream._cv:
+                            stream._cv.wait_for(lambda: stream._seq != seq, timeout=5.0)
+                            jpg, seq = stream._jpeg, stream._seq
+                        if jpg is None:
+                            continue
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    with stream._cv:
+                        stream.viewers -= 1
+
+        self.srv = ThreadingHTTPServer(addr, H)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True, name="mjpeg-http").start()
+        threading.Thread(target=self._encode, daemon=True, name="mjpeg-enc").start()
+        log(f"[vision-pc] camera stream on http://{addr[0]}:{self.srv.server_address[1]}/stream")
+
+    def offer(self, *frame):
+        if self.viewers:
+            with self._cv:
+                self._slot = frame
+                self._cv.notify_all()
+
+    def _encode(self):
+        import cv2  # noqa: WPS433
+        t_last = 0.0
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._slot is not None, timeout=1.0)
+                frame, self._slot = self._slot, None
+            if frame is None:
+                continue
+            wait = self.period - (time.monotonic() - t_last)
+            if wait > 0:
+                time.sleep(wait)
+            t_last = time.monotonic()
+            try:
+                img = self.annotate(*frame)
+                if img.shape[1] > self.width:
+                    img = cv2.resize(img, (self.width, round(img.shape[0] * self.width / img.shape[1])), interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[vision-pc] stream frame failed: {e}")
+                continue
+            if ok:
+                with self._cv:
+                    self._jpeg, self._seq = buf.tobytes(), self._seq + 1
+                    self._cv.notify_all()

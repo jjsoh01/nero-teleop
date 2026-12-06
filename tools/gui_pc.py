@@ -189,7 +189,8 @@ class Panel:
         self.hub = Hub()
         self.pc_ip = a.pc_ip or self._my_ip(a.jetson)
         py = [sys.executable, "-u"]
-        vision = py + ["tools/vision_pc.py", "--jetson", f"{a.jetson}:{a.vision_port}"] + (["--view"] if not a.no_view else [])
+        vision = (py + ["tools/vision_pc.py", "--jetson", f"{a.jetson}:{a.vision_port}", "--stream", f"127.0.0.1:{a.stream_port}"]
+                  + (["--view"] if a.vision_window else []))
         self.procs = {"vision": LocalProc(self.hub, "vision", vision),
                       "rail": LocalProc(self.hub, "rail", py + ["tools/rail_pc.py", "--jetson", f"{a.jetson}:{a.rail_port}"])}
         try:
@@ -217,7 +218,7 @@ class Panel:
         self.hub.publish(dict(t="state", control=self.ctl.up, control_why=self.ctl.why,
                               teleop=self.teleop_remote, vision=self.procs["vision"].running,
                               rail=self.procs["rail"].running, jetson=self.a.jetson, pc_ip=self.pc_ip,
-                              labels=self.labels))
+                              labels=self.labels, stream=f"http://127.0.0.1:{self.a.stream_port}/stream"))
 
     def set_label(self, name, label):
         name, label = str(name), str(label).strip()[:40]
@@ -337,8 +338,8 @@ class Panel:
         if path == "/api/urgent":
             return self.ctl.send(dict(urgent=str(body.get("what", ""))))
         if path == "/api/proc":
-            if self.a.demo:
-                return False, "demo mode: starting programs is disabled (no Jetson, no rail, no camera)"
+            if self.a.demo and body.get("name") != "vision":
+                return False, "demo mode: only the vision button works (no Jetson teleop, no rail)"
             name, action = body.get("name"), body.get("action")
             if name == "teleop":
                 r = self.teleop_start(body.get("opts") or {}) if action == "start" else self.teleop_stop()
@@ -445,10 +446,11 @@ def main():
     ap.add_argument("--vision-port", type=int, default=5810)
     ap.add_argument("--rail-port", type=int, default=5811)
     ap.add_argument("--control-port", type=int, default=5812)
-    ap.add_argument("--no-view", action="store_true", help="start vision_pc.py without its camera window")
+    ap.add_argument("--vision-window", action="store_true", help="also open vision_pc.py's own camera window (the panel shows the view anyway)")
+    ap.add_argument("--stream-port", type=int, default=8766, help="vision_pc.py's camera stream for the panel (127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765, help="web page port (127.0.0.1 only)")
     ap.add_argument("--demo", action="store_true",
-                    help="UI preview against a local --dry-run teleop: the start/stop program buttons do nothing")
+                    help="UI preview against a local --dry-run teleop: only the vision button works (teleop / rail refused)")
     a = ap.parse_args()
     a.ssh = a.ssh or a.jetson
     panel = Panel(a)
