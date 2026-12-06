@@ -62,7 +62,9 @@
   .stations button { min-width:90px; }
   .st { display:inline-flex; }
   .st button.go { border-top-right-radius:0; border-bottom-right-radius:0; }
-  .st button.edit { border-left:none; border-top-left-radius:0; border-bottom-left-radius:0; min-width:0; padding:8px 8px; color:var(--dim); }
+  .st button.edit { border-left:none; border-radius:0; min-width:0; padding:8px 8px; color:var(--dim); }
+  .st button.del { border-radius:0 6px 6px 0; }
+  .st button.del:hover:not(:disabled) { background:#5a1d1d; }
   .group-title { font-size:12px; color:var(--dim); width:100%; margin-top:2px; }
   details summary { cursor:pointer; color:var(--dim); font-size:13px; margin-bottom:8px; }
   #toast { position:fixed; right:16px; bottom:16px; max-width:480px; background:#3b1a1a; border:1px solid var(--bad); padding:10px 14px; border-radius:8px; display:none; }
@@ -352,7 +354,13 @@ function renderStations(names) {
       const e = document.createElement("button");
       e.className = "edit"; e.textContent = "✎"; e.title = "버튼 이름 바꾸기";
       e.addEventListener("click", () => editLabel(n));
-      wrap.append(b, e); box.appendChild(wrap);
+      const x = document.createElement("button");
+      x.className = "edit del"; x.textContent = "🗑"; x.title = `${n} 삭제 (데이터)`; x.dataset.k = "";
+      x.addEventListener("click", () => {
+        if (!confirm(`${labels[n] ? labels[n] + " (" + n + ")" : n} 을(를) 삭제할까?\n\n스테이션과 이 스테이션이 들어간 경로·레시피가 Jetson 의 deleted_<시각> 폴더로 옮겨진다 (되돌리려면 파일을 다시 옮기면 됨).`)) return;
+        post("/api/cmd", {cmd: "delete_station", name: n});
+      });
+      wrap.append(b, e, x); box.appendChild(wrap);
     });
   });
   if (!names.length) box.innerHTML = '<span class="note">저장된 스테이션 없음 — 티칭부터</span>';

@@ -335,6 +335,14 @@ class Panel:
         if path == "/api/label":
             ok, msg = self.set_label(body.get("name", ""), body.get("label", ""))
             return ok, msg
+        if path == "/api/cmd":
+            if body.get("cmd") != "delete_station" or not str(body.get("name", "")).strip():
+                return False, "bad command"
+            name = str(body["name"])
+            ok, msg = self.ctl.send(dict(cmd="delete_station", name=name))
+            if ok and name in self.labels:
+                self.set_label(name, "")
+            return ok, msg
         if path == "/api/urgent":
             return self.ctl.send(dict(urgent=str(body.get("what", ""))))
         if path == "/api/proc":

@@ -759,6 +759,28 @@ class SpaceMouseTeleop:
         return dict(q=[round(float(v), 4) for v in self.s.q_meas], qc=[round(float(v), 4) for v in self.s.q_cmd],
                     up=[round(float(v), 4) for v in self.s.up])
 
+    def _control_cmd(self, msg):
+        """Panel commands that are not keys (run on the loop thread, like a key)."""
+        if msg.get("cmd") != "delete_station":
+            print(f"[control] unknown command {msg.get('cmd')!r}")
+            return
+        import stations as _stn  # noqa: WPS433
+        name = str(msg.get("name", ""))
+        if self.path_rec is not None and self.path_rec.get("from") == name:
+            print(f"[teleop] {name} NOT deleted: the drive from it is being recorded (finish with w / j first)")
+            return
+        try:
+            moved = _stn.trash_station(name)
+        except (ValueError, OSError) as e:
+            print(f"[teleop] delete {name} failed: {e}")
+            return
+        if getattr(self.last_station, "name", None) == name:
+            self.last_station = None
+        self._stations_t = 0.0                    # the panel's list refreshes now
+        where = " + ".join(sorted({os.path.relpath(os.path.dirname(b), DATA_DIR) for _, b in moved}))
+        print(f"[teleop] {name} deleted with {len(moved) - 1} path/recipe file(s) "
+              f"({', '.join(os.path.basename(a) for a, _ in moved[1:]) or 'none'}) — moved to src/data/{where} (move back to restore)")
+
     def control_urgent(self, what):
         """Link thread: actions that must work even while the loop is blocked."""
         if what == "rail_stop":
@@ -803,6 +825,11 @@ class SpaceMouseTeleop:
             return
         if self._digit_buf and time.monotonic() - self._digit_t > 0.6:
             self._commit_digits()
+        if self.control is not None:
+            cmd = self.control.poll_cmd()
+            if cmd:
+                self._control_cmd(cmd)
+                return
         k = self.keys.poll() if self.keys is not None else None
         if not k and self.control is not None:
             k = self.control.poll()

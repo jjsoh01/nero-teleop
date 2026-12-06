@@ -232,6 +232,47 @@ def list_stations(directory=STATIONS_DIR):
                   if f.endswith(".json") and f.split("_")[0] in ("st", "pick", "place"))
 
 
+RECIPES_DIR = os.path.join(_SRC, "data", "recipes")
+
+
+def station_files(name, directory=STATIONS_DIR, recipes_dir=RECIPES_DIR):
+    """The station file plus every recorded path and recipe that names it (pick_2 never matches pick_25)."""
+    out = []
+    own = os.path.join(directory, f"{name}.json")
+    if os.path.isfile(own):
+        out.append(own)
+    if os.path.isdir(directory):
+        for f in sorted(os.listdir(directory)):
+            if f.startswith("path_") and f.endswith(".json"):
+                stem = f[5:-5]
+                if stem.startswith(f"{name}_to_") or stem.endswith(f"_to_{name}"):
+                    out.append(os.path.join(directory, f))
+    if os.path.isdir(recipes_dir):
+        for f in sorted(os.listdir(recipes_dir)):
+            if f.endswith(".json") and (f[:-5].startswith(f"{name}_") or f[:-5].endswith(f"_{name}")):
+                out.append(os.path.join(recipes_dir, f))
+    return out
+
+
+def trash_station(name, directory=STATIONS_DIR, recipes_dir=RECIPES_DIR):
+    """'Delete' a taught station: move it and its paths / recipes into deleted_<time>/ next to them
+    (list_stations no longer sees them; move them back to restore). → list of (from, to)."""
+    if not name or "/" in name or name.startswith(".") or name.split("_")[0] not in ("st", "pick", "place"):
+        raise ValueError(f"not a station name: {name!r}")
+    files = station_files(name, directory, recipes_dir)
+    if not files or not files[0].endswith(f"{os.sep}{name}.json"):
+        raise FileNotFoundError(f"no station {name}")
+    tag = "deleted_" + _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    moved = []
+    for src in files:
+        dst_dir = os.path.join(os.path.dirname(src), tag)
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, os.path.basename(src))
+        os.replace(src, dst)
+        moved.append((src, dst))
+    return moved
+
+
 def make_station(name, q, p, R, locked=True, detection=None, note="", detections=None, detections_grasp=None):
     """detection: (tag_id, tag_size_m, T_cam_tag, reproj_err) or None — the primary tag.
     detections: list of such tuples for every tag in view (the primary may be among them).

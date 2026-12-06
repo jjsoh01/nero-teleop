@@ -97,6 +97,43 @@ class ControlLinkTest(unittest.TestCase):
         finally:
             c2.close()
 
+    def test_command_reaches_the_loop_and_goes_stale(self):
+        self.c.send(cmd="delete_station", name="pick_30")
+        t_end = time.monotonic() + 1
+        got = None
+        while got is None and time.monotonic() < t_end:
+            got = self.srv.poll_cmd()
+            time.sleep(0.005)
+        self.assertEqual(got, dict(cmd="delete_station", name="pick_30"))
+        self.assertIsNone(self.srv.poll())               # not a key
+        self.c.send(cmd="delete_station", name="pick_2")
+        time.sleep(control_link.STALE_S + 0.2)          # loop was busy: never runs later
+        self.assertIsNone(self.srv.poll_cmd())
+        self.c.wait_for(lambda m: m.get("t") == "reject")
+
+    def test_trash_station_moves_only_its_own_files(self):
+        import tempfile
+        import stations
+        d = tempfile.mkdtemp()
+        st, rc = os.path.join(d, "st"), os.path.join(d, "rc")
+        os.makedirs(st)
+        os.makedirs(rc)
+        for f in ["pick_2", "pick_25", "place_1", "path_pick_2_to_mid", "path_pick_25_to_mid",
+                  "path_pick_2_to_place_1", "path_place_1_to_pick_2"]:
+            open(os.path.join(st, f + ".json"), "w").write("{}")
+        for f in ["pick_2_place_1", "pick_25_place_1"]:
+            open(os.path.join(rc, f + ".json"), "w").write("{}")
+        moved = stations.trash_station("pick_2", st, rc)
+        self.assertEqual(sorted(os.path.basename(a) for a, _ in moved),
+                         ["path_pick_2_to_mid.json", "path_pick_2_to_place_1.json", "path_place_1_to_pick_2.json",
+                          "pick_2.json", "pick_2_place_1.json"])
+        self.assertEqual(stations.list_stations(st), ["pick_25", "place_1"])
+        self.assertTrue(all(os.path.isfile(b) for _, b in moved))   # recoverable
+        with self.assertRaises(FileNotFoundError):
+            stations.trash_station("pick_2", st, rc)
+        with self.assertRaises(ValueError):
+            stations.trash_station("../x", st, rc)
+
     def test_quiet_client_stays_connected(self):
         time.sleep(6.0)                                  # the PC only listens; it sends nothing for a while
         self.assertTrue(self.srv.connected())

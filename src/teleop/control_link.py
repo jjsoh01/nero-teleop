@@ -5,6 +5,7 @@ the old one):
 
   client → teleop   {"keys": "h"}          the same keys as the terminal ("x2" = rail to SW2,
                                             "30\\r" = go to the station of tag 30)
+                    {"cmd": "delete_station", "name": "pick_30"}   run by the loop like a key
                     {"urgent": "rail_stop"} handled at once on the link thread, even while the arm
                                             is busy with an automatic move
   teleop → client   {"t": "status", ...}   ~4 Hz snapshot (status_fn), "busy" while the 100 Hz loop
@@ -37,6 +38,7 @@ class ControlServer:
         self.peer, self.status_fn, self.urgent_fn, self.log = peer, status_fn, urgent_fn, log
         self.pose_fn = pose_fn
         self._inbox = queue.Queue()               # (t_received, keys)
+        self._cmds = queue.Queue()                # (t_received, {"cmd": ...})
         self._cur = ""                            # rest of the command being fed to the loop
         self._out = None                          # queue.Queue of the current client
         self._conn = None
@@ -71,6 +73,19 @@ class ControlServer:
             return None
         self._cur = keys[1:]
         return keys[0]
+
+    def poll_cmd(self):
+        """Next panel command for the loop ({"cmd": ...}) or None; stale ones are dropped like keys."""
+        try:
+            t, msg = self._cmds.get_nowait()
+        except queue.Empty:
+            return None
+        if time.monotonic() - t > STALE_S:
+            why = "the arm was busy (automatic move) — not run, press again"
+            self.log(f"[control] ignored {msg.get('cmd')}: {why}")
+            self._send(dict(t="reject", keys=str(msg.get("cmd")), why=why))
+            return None
+        return msg
 
     def push_log(self, text):
         """Called from stdout (any thread): forward complete lines, never block."""
@@ -179,6 +194,8 @@ class ControlServer:
                 continue
             if msg.get("urgent"):
                 self._urgent(str(msg["urgent"]))
+            elif msg.get("cmd"):
+                self._cmds.put((time.monotonic(), msg))
             elif msg.get("keys"):
                 self._inbox.put((time.monotonic(), str(msg["keys"])))
 
