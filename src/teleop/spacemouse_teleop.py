@@ -904,8 +904,19 @@ class SpaceMouseTeleop:
         ev = None
 
         def done(job):
+            here = job.get("stopped_at")                  # s between sensors: a spot the replay can reach again
+            import rail_remote as rr  # noqa: WPS433
             if ev is not None:
-                ev.update(i_d=len(rec["t"]), t_d=time.monotonic(), ok=bool(job["ok"]))
+                ev.update(i_d=len(rec["t"]), t_d=time.monotonic(), ok=bool(job["ok"] or here),
+                          ran_s=round(float(job.get("ran_s") or 0.0), 2))
+                if here:
+                    d, secs, _ = rr.parse_pos(here)[1][-1]
+                    ev.update(to=here, via=[d, secs])
+            if here:
+                print(f"\n[teleop] rail stopped at {rr.label(here)}"
+                      + ("  — recorded: the replay stops the rail here too" if ev is not None else
+                         "  — position kept (a station or drive taught here replays it)"))
+                return
             print(f"\n[teleop] rail {'OK' if job['ok'] else 'FAILED'}: {job['msg']}"
                   + ("" if job["ok"] or ev is None else "  — the drive being recorded is now unusable (re-teach it)"))
         if rec is not None and pos0 is None:
@@ -931,7 +942,7 @@ class SpaceMouseTeleop:
             return None
         why = ("is moving" if (self.rail.busy() or self.rail.moving) else
                "is down: " + self.rail.health()[1] if not self.rail.health()[0] else
-               "is not at a sensor" if self.rail.pos is None else None)
+               "position is unknown" if self.rail.pos is None else None)
         if why:
             print(f"[teleop] WARNING: rail {why} — {what} saved WITHOUT a rail position")
             return None

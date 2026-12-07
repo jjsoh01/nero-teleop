@@ -266,11 +266,35 @@ class RelayTest(unittest.TestCase):
         time.sleep(0.3)                                       # off SW1, between sensors
         self.jetson.stop()
         self.assertFalse(job["ok"])
-        time.sleep(0.6)                                       # PC state report: between sensors
-        self.assertIsNone(self.jetson.pos)
-        job3, msg = self.jetson.start("sw2")
+        time.sleep(0.6)                                       # PC state report "모름" keeps the spot
+        self.assertTrue(rr.is_spot(self.jetson.pos), self.jetson.pos)
+        self.assertTrue(self.jetson.pos.startswith("SW1 d0.") and self.jetson.pos.endswith(":SW3"))
+        job3, msg = self.jetson.start("sw2")                  # between SW1 and SW3: side of SW2 unknown
         self.assertIsNone(job3)
         self.assertIn("unknown", msg)
+
+    def test_stop_between_sensors_and_come_back(self):
+        job, _ = self.jetson.start("sw2")
+        time.sleep(0.2)
+        self.jetson.stop()
+        here = self.jetson.pos
+        self.assertTrue(rr.is_spot(here), here)
+        self.assertEqual(job["stopped_at"], here)
+        time.sleep(0.5)
+        x_stop = self.fake.x
+        self.assertGreater(x_stop, 0.1)
+        self.assertLess(x_stop, 0.9)
+        self.assertEqual(self.jetson.pos, here)
+        ok, msg = self.jetson.goto("sw1", timeout=6)          # from the spot: direction known (u)
+        self.assertTrue(ok, msg)
+        self.assertAlmostEqual(self.fake.x, 0.0)
+        ok, msg = self.jetson.goto(here, timeout=6)           # SW1 then the same timed step
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.jetson.pos, here)
+        self.assertAlmostEqual(self.fake.x, x_stop, delta=0.12)
+        ok, msg = self.jetson.goto("sw2", timeout=6)
+        self.assertTrue(ok, msg)
+        self.assertAlmostEqual(self.fake.x, 1.0)
 
     def test_stop_right_after_start_wins(self):
         job, _ = self.jetson.start("sw3")
@@ -310,11 +334,40 @@ class _FakeRailClient(rr._RailBase):
         return ""
 
     def _send_move(self, job):
-        self.log_.append(("start", job["target"]))
+        self.log_.append(("start", job["target"]) if job["target"] in rr.SENSORS else ("start", job["target"], job["cmd"]))
         threading.Timer(self.dur, lambda: self._finish(job, True, "ok", pos=job["target"])).start()
 
     def _send_stop(self):
         self.log_.append(("stop",))
+
+
+class SpotTest(unittest.TestCase):
+    def test_spots(self):
+        p = rr.spot("SW1", "d", 12.3, "SW2")
+        self.assertEqual(p, "SW1 d12.30:SW2")
+        self.assertEqual(rr.parse_pos(p), ("SW1", [("d", 12.3, "SW2")]))
+        self.assertEqual(rr.span(p), (0, 1))
+        self.assertEqual(rr.span(rr.spot(p, "u", 4, "SW1")), (0, 1))
+        self.assertEqual(rr.span(rr.spot("SW3", "u", 50, "SW1")), (0, 2))
+        self.assertIsNone(rr.spot(None, "d", 1, "SW2"))
+        self.assertFalse(rr.is_spot("SW2"))
+        self.assertEqual(rr.plan_move("sw2", p), ("d,sw2", "SW2", None))
+        self.assertEqual(rr.plan_move("sw3", p), ("d,sw3", "SW3", None))
+        self.assertEqual(rr.plan_move("sw1", p), ("u,sw1", "SW1", None))
+        self.assertIn("SW1~SW2", rr.label(p))
+
+    def test_step_to_a_spot(self):
+        rail = _FakeRailClient("SW1")
+        job, msg = rail.start("SW1 d0.30:SW2")
+        self.assertEqual(job["cmd"], "d,0.30")
+        rail.wait(job)
+        self.assertEqual(rail.pos, "SW1 d0.30:SW2")
+        rail.pos = "SW3"
+        job, msg = rail.start("SW1 d0.30:SW2")
+        self.assertIsNone(job)
+        self.assertTrue(msg.startswith(rr.NEEDS_GOTO))
+        job, _ = rail.start("SW1 d0.30:SW2", via=("u", 0.7))      # the way back of a reversed drive
+        self.assertEqual(job["cmd"], "u,0.70")
 
 
 class RailPathTest(unittest.TestCase):
@@ -355,6 +408,26 @@ class RailPathTest(unittest.TestCase):
         self.assertEqual(calls[1], ("raw", 9, True))                       # samples 10..18 while the rail runs
         self.assertEqual(calls[2][0], "smooth")
         self.assertEqual(rail.pos, "SW1")
+
+    def test_stop_between_sensors_replays_and_reverses(self):
+        n, spot = 30, "SW2 u1.50:SW1"
+        q = np.zeros((n, 7))
+        rec = dict(t=np.arange(n) * 0.1, q=q, rail0="SW2", rail_events=[
+            {"i_s": 5, "i_d": 12, "from": "SW2", "to": spot, "via": ["u", 1.5], "cmd": "u,sw1", "ran_s": 1.5, "ok": True},
+            {"i_s": 20, "i_d": 25, "from": spot, "to": "SW1", "cmd": "u,sw1", "ran_s": 2.0, "ok": True}])
+        rail = _FakeRailClient("SW2", dur=0.05)
+        ok, msg = rail_path.replay(rec, rail, lambda t, q: True, lambda t, q: True, lambda dt: time.sleep(dt), log=quiet)
+        self.assertTrue(ok, msg)
+        self.assertEqual(rail.log_, [("start", spot, "u,1.50"), ("start", "SW1")])
+        ev, r0 = rail_path.reverse(rec["rail_events"], n, "SW2")
+        self.assertEqual(r0, "SW1")
+        self.assertEqual([(e["from"], e["to"], e.get("via")) for e in ev],
+                         [("SW1", spot, ["d", 2.0]), (spot, "SW2", None)])
+        rail = _FakeRailClient("SW1", dur=0.05)
+        ok, msg = rail_path.replay(dict(rec, rail0=r0, rail_events=ev), rail, lambda t, q: True, lambda t, q: True,
+                                   lambda dt: time.sleep(dt), log=quiet)
+        self.assertTrue(ok, msg)
+        self.assertEqual(rail.log_, [("start", spot, "d,2.00"), ("start", "SW2")])
 
     def test_refusals(self):
         self.assertIn("--rail-listen", rail_path.check(self.rec(), None))

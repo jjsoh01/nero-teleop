@@ -22,6 +22,14 @@ Wire (same framing as vision_link, its own TCP port, so a vision outage does not
   PC → Jetson  {"type": "hello", "port"} | {"type": "state", "pos", "moving", "line"}
                {"type": "done", "id", "ok", "pos", "msg"}
 The PC stops the rail (`s`) when the link to the Jetson drops.
+
+Stops between sensors (2026-12-07): the rail has no encoder, so a spot between sensors is named by
+how it was reached, measured in seconds of travel from a sensor ("dead reckoning"):
+    "SW1 d12.30:SW2"           12.30 s down from SW1, on the way to SW2 (= between SW1 and SW2)
+    "SW1 d12.30:SW2 u4.00:SW1" then 4 s back up toward SW1
+`s` during a sensor move (or a timed move) turns the position into such a spot instead of
+"unknown". goto(spot) reproduces it: the anchor sensor, then the same timed moves (u,<s> / d,<s>).
+The ":SWn" part bounds the spot, so x1/x2/x3 from it still know their direction.
 """
 from __future__ import annotations
 
@@ -69,6 +77,16 @@ def plan_move(target, pos):
         return None, tgt, None
     if pos in SENSORS:
         d = "d" if SENSORS.index(tgt) > SENSORS.index(pos) else "u"
+    elif is_spot(pos):
+        lo, hi = span(pos)
+        i = SENSORS.index(tgt)
+        if i <= lo:
+            d = "u"
+        elif i >= hi:
+            d = "d"
+        else:
+            return None, tgt, (f"rail stands between {SENSORS[lo]} and {SENSORS[hi]} — which side of {tgt} is "
+                               f"unknown; send it to an end first (x1 = SW1 or x3 = SW3)")
     elif tgt == "SW1":
         d = "u"
     elif tgt == "SW3":
@@ -76,6 +94,70 @@ def plan_move(target, pos):
     else:
         return None, tgt, "rail position unknown — send it to an end first (x1 = SW1 or x3 = SW3)"
     return f"{d},{tgt.lower()}", tgt, None
+
+
+_SEG = re.compile(r"([ud])(\d+(?:\.\d+)?):(SW[123])")
+NEEDS_GOTO = "needs goto"
+
+
+def parse_pos(p):
+    """'SW1' → ('SW1', []);  'SW1 d12.30:SW2' → ('SW1', [('d', 12.3, 'SW2')]);  None / bad → None."""
+    if not p:
+        return None
+    parts = str(p).split()
+    if parts[0] not in SENSORS:
+        return None
+    segs = []
+    for x in parts[1:]:
+        m = _SEG.fullmatch(x)
+        if not m:
+            return None
+        segs.append((m.group(1), float(m.group(2)), m.group(3)))
+    return parts[0], segs
+
+
+def is_spot(p):
+    """A known position between sensors (not a sensor, not unknown)."""
+    pp = parse_pos(p)
+    return pp is not None and bool(pp[1])
+
+
+def spot(frm, d, secs, bound):
+    """Position after `secs` of travel in direction d ('u'/'d') from frm toward sensor bound. None if frm unknown."""
+    if parse_pos(frm) is None or d not in ("u", "d") or bound not in SENSORS:
+        return None
+    return f"{frm} {d}{max(0.0, float(secs)):.2f}:{bound}"
+
+
+def span(p):
+    """(lo, hi) sensor indices the rail stands between (lo == hi: at a sensor). None = unknown."""
+    pp = parse_pos(p)
+    if pp is None:
+        return None
+    lo = hi = SENSORS.index(pp[0])
+    for d, _, b in pp[1]:
+        if d == "d":
+            hi = SENSORS.index(b)
+        else:
+            lo = SENSORS.index(b)
+    return min(lo, hi), max(lo, hi)
+
+
+def label(p):
+    """Short name for logs / the panel: 'SW2', 'SW1~SW2 [SW1 d12.30:SW2]', 'unknown'."""
+    if p is None:
+        return "unknown"
+    sp = span(p)
+    if sp is None:
+        return str(p)
+    if not is_spot(p):
+        return p
+    return f"{SENSORS[sp[0]]}~{SENSORS[sp[1]]} [{p}]"
+
+
+def _sensor_or_none(t):
+    """What the Uno driver waits for: a sensor, or None (timed move, also the step to a spot)."""
+    return t if t in SENSORS else None
 
 
 def find_uno():
@@ -246,35 +328,55 @@ class _RailBase:
         j = self._job
         return j is not None and not j["done"].is_set()
 
-    def start(self, target, on_done=None, timeout=MOVE_TIMEOUT_S):
-        """→ (job | None, message). job None = nothing sent (already there, refused, or link down)."""
+    def start(self, target, on_done=None, timeout=MOVE_TIMEOUT_S, via=None):
+        """→ (job | None, message). job None = nothing sent (already there, refused, or link down).
+        target may be a spot between sensors: reached in one timed move when it is the current position
+        plus one step (or with via = (dir, seconds) from here); otherwise the message starts NEEDS_GOTO."""
         ok, why = self.health()
         if not ok:
             return None, f"rail down: {why}"
         if self.busy():
-            return None, f"rail busy (moving to {self._job['target'] or 'timed move'})"
-        try:
-            cmd, tgt, err = plan_move(target, self.pos)
-        except ValueError as e:
-            return None, str(e)
-        if err:
-            return None, err
-        if cmd is None:
-            return None, f"rail already at {tgt}"
+            return None, f"rail busy (moving to {label(self._job['target']) if self._job['target'] else 'timed move'})"
+        if is_spot(target):
+            if self.pos == target:
+                return None, f"rail already at {label(target)}"
+            if via is None:
+                base, step = target.rsplit(" ", 1)
+                if base != self.pos:
+                    return None, f"{NEEDS_GOTO}: {label(target)} is not one step from {label(self.pos)}"
+                d, secs, _ = parse_pos(target)[1][-1]
+                via = (d, secs)
+            d, secs = str(via[0]), float(via[1])
+            if d not in ("u", "d") or not 0.0 < secs <= 60.0:
+                return None, f"rail step {via!r}: needs u/d and 0..60 s"
+            cmd, tgt, timeout = f"{d},{secs:.2f}", target, secs + 15.0
+        else:
+            try:
+                cmd, tgt, err = plan_move(target, self.pos)
+            except ValueError as e:
+                return None, str(e)
+            if err:
+                return None, err
+            if cmd is None:
+                return None, f"rail already at {tgt}"
         with self._lock:
             self._jid += 1
             job = dict(id=self._jid, target=tgt, cmd=cmd, t0=time.monotonic(), done=threading.Event(),
-                       ok=False, msg="", on_done=on_done, timeout=float(timeout))
+                       ok=False, msg="", on_done=on_done, timeout=float(timeout), start=self.pos,
+                       ran_s=None, stopped_at=None)
             self._job = job
         self.moving = True
         self._send_move(job)
-        return job, f"rail {cmd} ({self.pos or '?'} → {tgt or cmd})"
+        return job, f"rail {cmd} ({label(self.pos)} → {label(tgt) if tgt else cmd})"
 
     def _finish(self, job, ok, msg, pos=None):
         if job["done"].is_set():
             return
         if pos is not None or ok:
             self.pos = pos if pos is not None else job["target"]
+        job["t_end"] = time.monotonic()
+        if job["ran_s"] is None:
+            job["ran_s"] = job["t_end"] - job["t0"]
         job["ok"], job["msg"] = bool(ok), msg
         self.moving = False
         job["done"].set()
@@ -300,7 +402,18 @@ class _RailBase:
         return job["ok"], job["msg"]
 
     def goto(self, target, idle=None, timeout=MOVE_TIMEOUT_S):
-        """Blocking move. Already there → (True, ...). → (ok, msg)."""
+        """Blocking move. Already there → (True, ...). → (ok, msg).
+        A spot between sensors: its anchor sensor first, then its timed steps as taught."""
+        if is_spot(target) and self.pos != target:
+            base = target.rsplit(" ", 1)[0]
+            if self.pos != base:
+                ok, msg = self.goto(base, idle, timeout)
+                if not ok:
+                    return False, msg
+            job, msg = self.start(target)
+            if job is None:
+                return False, msg
+            return self.wait(job, idle)
         job, msg = self.start(target, timeout=timeout)
         if job is None:
             return msg.startswith("rail already at"), msg
@@ -310,8 +423,13 @@ class _RailBase:
         self._send_stop()
         j = self._job
         if j is not None and not j["done"].is_set():
-            self._finish(j, False, "stopped (s)", pos=None)
-            self.pos = None                     # stopped between sensors (the next state report corrects it)
+            ran = time.monotonic() - j["t0"]
+            tgt = j["target"]
+            bound = tgt if tgt in SENSORS else (parse_pos(tgt)[1][-1][2] if is_spot(tgt) else None)
+            here = spot(j.get("start"), j["cmd"][:1], ran, bound)    # None: started from an unknown position
+            j["ran_s"], j["stopped_at"] = ran, here
+            self._finish(j, False, f"stopped (s) at {label(here)}", pos=None)
+            self.pos = here
 
     def status_line(self):
         ok, why = self.health()
@@ -319,8 +437,8 @@ class _RailBase:
             return f"RAIL DOWN: {why}"
         j = self._job
         if j is not None and not j["done"].is_set():
-            return f"rail → {j['target'] or j['cmd']} {time.monotonic() - j['t0']:.0f}s"
-        return f"rail {self.pos or '?'}"
+            return f"rail → {label(j['target']) if j['target'] else j['cmd']} {time.monotonic() - j['t0']:.0f}s"
+        return f"rail {label(self.pos) if self.pos else '?'}"
 
 
 class RailLocal(_RailBase):
@@ -344,7 +462,7 @@ class RailLocal(_RailBase):
         self._cancel.clear()
 
         def run():
-            ok, msg = self.uno.move(job["cmd"], job["target"], job["timeout"], cancel=self._cancel)
+            ok, msg = self.uno.move(job["cmd"], _sensor_or_none(job["target"]), job["timeout"], cancel=self._cancel)
             self._finish(job, ok, msg, pos=self.uno.pos)
         threading.Thread(target=run, daemon=True, name="rail-move").start()
 
@@ -404,7 +522,7 @@ class RailRemote(_RailBase):
             return False
 
     def _send_move(self, job):
-        if not self._send(dict(type="move", id=job["id"], cmd=job["cmd"], target=job["target"], timeout=job["timeout"])):
+        if not self._send(dict(type="move", id=job["id"], cmd=job["cmd"], target=_sensor_or_none(job["target"]), timeout=job["timeout"])):
             self._finish(job, False, "rail link lost")
 
     def _send_stop(self):
@@ -452,15 +570,20 @@ class RailRemote(_RailBase):
                 if kind == "state":
                     j = self._job
                     if j is None or j["done"].is_set():      # between moves the PC's report is the truth
-                        self.pos, self.moving = hdr.get("pos"), bool(hdr.get("moving"))
+                        p, mv = hdr.get("pos"), bool(hdr.get("moving"))
+                        if j is not None and time.monotonic() - j["t_end"] < 1.5:
+                            continue                        # sent before the PC saw the end of the move
+                        if not (p is None and not mv and is_spot(self.pos)):   # "모름" = our spot between sensors
+                            self.pos = p
+                        self.moving = mv
                 elif kind == "hello":
                     self.pos, self.moving = hdr.get("pos"), bool(hdr.get("moving"))
                     self.log(f"[rail] PC Uno on {hdr.get('port')}: position {self.pos or 'unknown'}")
                 elif kind == "done":
                     j = self._job
-                    if j is not None and j["id"] == hdr.get("id"):
+                    if j is not None and j["id"] == hdr.get("id") and not j["done"].is_set():
                         self._finish(j, hdr.get("ok"), hdr.get("msg", ""), pos=hdr.get("pos"))
-                        if not hdr.get("pos"):
+                        if not hdr.get("pos") and not hdr.get("ok"):
                             self.pos = None
         except (OSError, ValueError, self.vl.LinkClosed) as e:
             if self._conn is conn:
