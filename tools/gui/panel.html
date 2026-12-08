@@ -153,8 +153,14 @@
       <button class="big" data-rail="3">SW3</button>
       <button class="big" data-rail="4">SW4 (아래 끝)</button>
     </div>
+    <div class="row">
+      <button data-jog="u" title="시간 이동 u,초 — 센서 없이 움직임">▲ u (위로)</button>
+      <button data-jog="d" title="시간 이동 d,초 — 센서 없이 움직임">▼ d (아래로)</button>
+      <select id="jog-s"><option>0.5</option><option selected>1</option><option>2</option><option>5</option></select> 초
+    </div>
     <div class="row"><button class="stop" id="railstop2">■ 레일 정지</button></div>
-    <p class="note">위치 모름(?)이면 SW2·SW3 는 거부 — SW1 이나 SW4 부터. 이동 중 정지하면 그 자리를 시간으로 기억함.</p>
+    <p class="note">위치 모름(?)이면 SW2·SW3 는 거부 — SW1 이나 SW4 부터. 이동 중 정지하면 그 자리를 시간으로 기억함.
+      ▲▼ 는 센서를 안 보는 시간 이동(끝 센서를 넘어갔을 때 되돌리기용) — 끝 밖으로 더 보내지 않게 짧게. 경로 녹화 중엔 안 됨.</p>
   </section>
 
   <!-- teach -->
@@ -259,7 +265,17 @@ async function post(path, body) {
     return j;
   } catch (e) { toast("패널 서버 연결 끊김 (tools/gui_pc.py 실행 중?)"); }
 }
-const keys = (k) => post("/api/keys", {keys: k});
+const lastKey = {};
+const keys = (k) => {                       // the same key twice within 0.4 s is a double click, not two commands
+  const now = Date.now();
+  if (now - (lastKey[k] || 0) < 400) return;
+  lastKey[k] = now;
+  return post("/api/keys", {keys: k});
+};
+// a focused button + held Enter would click ~30x/s (keyboard repeat): buttons are mouse-only here
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.tagName === "BUTTON") e.preventDefault();
+}, true);
 
 // ---- buttons
 document.querySelectorAll("[data-k]").forEach(b => b.addEventListener("click", () => {
@@ -267,6 +283,8 @@ document.querySelectorAll("[data-k]").forEach(b => b.addEventListener("click", (
   keys(b.dataset.k);
 }));
 document.querySelectorAll("[data-rail]").forEach(b => b.addEventListener("click", () => keys("x" + b.dataset.rail)));
+document.querySelectorAll("[data-jog]").forEach(b => b.addEventListener("click",
+  () => post("/api/cmd", {cmd: "rail_jog", dir: b.dataset.jog, s: parseFloat($("jog-s").value)})));
 ["railstop", "railstop2"].forEach(id => $(id).addEventListener("click", () => post("/api/urgent", {what: "rail_stop"})));
 
 const OPT_IDS = ["camera", "xl430", "force", "rail", "imu", "hover", "extra"];
@@ -307,9 +325,9 @@ function render() {
   dot("d-puck", live ? st.puck : null);
   $("busy").style.display = busy ? "block" : "none";
   $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지는 바로 됨). 급하면 팔 E-stop.` : "";
-  document.querySelectorAll("[data-k],[data-rail]").forEach(b => b.disabled = !live || busy);
+  document.querySelectorAll("[data-k],[data-rail],[data-jog]").forEach(b => b.disabled = !live || busy);
   $("railstop").disabled = $("railstop2").disabled = !live || !(st && st.rail);
-  document.querySelectorAll("[data-rail]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
+  document.querySelectorAll("[data-rail],[data-jog]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
   if (!live) {
     ["s-mode","s-p","s-yaw","s-grip","s-rail","s-vision","s-rec","s-last"].forEach(id => $(id).textContent = "—");
     $("s-hud").textContent = state.control ? "" : `패널 연결 안 됨: ${state.control_why || ""} — 텔레옵이 --control-listen 으로 실행 중인지 확인`;

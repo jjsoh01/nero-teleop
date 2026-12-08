@@ -304,6 +304,17 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertAlmostEqual(self.fake.x, 1.0)
 
+    def test_jog_without_sensors(self):
+        ok, msg = self.jetson.goto("d,0.2", timeout=5)          # panel ▼ d: timed, no sensor
+        self.assertTrue(ok, msg)
+        self.assertIn("d,0.2", self.fake.written)
+        self.assertGreater(self.fake.x, 0.1)
+        time.sleep(0.5)
+        self.assertIsNone(self.jetson.pos)                      # between sensors, not a remembered spot
+        ok, msg = self.jetson.goto("sw1", timeout=6)            # an end is still reachable
+        self.assertTrue(ok, msg)
+        self.assertAlmostEqual(self.fake.x, 0.0)
+
     def test_stop_right_after_start_wins(self):
         job, _ = self.jetson.start("sw3")
         self.jetson.stop()                                    # may reach the PC before its move thread runs

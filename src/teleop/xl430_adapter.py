@@ -93,7 +93,16 @@ class XL430TeleopGripper:
     # ---- teleop interface --------------------------------------------------------
     def set(self, open_):
         self.is_open = bool(open_)
-        self._q.put(("open" if open_ else "grip", ()))
+        self._replace_pending(("open" if open_ else "grip", ()))
+
+    def _replace_pending(self, item):
+        """Only the newest open/grip waits: a burst of g (2026-12-08: 480 queued, the jaws kept opening and
+        closing for minutes) collapses to its last command instead of being played out one by one."""
+        with self._q.mutex:
+            kept = [x for x in self._q.queue if x[0] not in ("open", "grip")]
+            self._q.queue.clear()
+            self._q.queue.extend(kept)
+        self._q.put(item)
 
     def toggle(self):
         self.set(not self.is_open)
@@ -103,7 +112,7 @@ class XL430TeleopGripper:
 
     def grip(self, object_mm=None, force_pct=None):
         self.is_open = False
-        self._q.put(("grip", (object_mm, force_pct)))
+        self._replace_pending(("grip", (object_mm, force_pct)))
 
     def close_driver(self):
         self._stop.set()

@@ -335,6 +335,14 @@ class Panel:
         if path == "/api/label":
             ok, msg = self.set_label(body.get("name", ""), body.get("label", ""))
             return ok, msg
+        if path == "/api/cmd" and body.get("cmd") == "rail_jog":
+            try:
+                secs = float(body.get("s", 0))
+            except (TypeError, ValueError):
+                secs = 0.0
+            if body.get("dir") not in ("u", "d") or not 0.05 <= secs <= 10.0:
+                return False, "bad jog"
+            return self.ctl.send(dict(cmd="rail_jog", dir=body["dir"], s=secs))
         if path == "/api/cmd":
             if body.get("cmd") != "delete_station" or not str(body.get("name", "")).strip():
                 return False, "bad command"

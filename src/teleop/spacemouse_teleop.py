@@ -761,6 +761,9 @@ class SpaceMouseTeleop:
 
     def _control_cmd(self, msg):
         """Panel commands that are not keys (run on the loop thread, like a key)."""
+        if msg.get("cmd") == "rail_jog":
+            self.rail_jog(msg.get("dir"), msg.get("s"))
+            return
         if msg.get("cmd") != "delete_station":
             print(f"[control] unknown command {msg.get('cmd')!r}")
             return
@@ -930,6 +933,26 @@ class SpaceMouseTeleop:
         print(f"[teleop] {msg}" + ("  — the arm stays free meanwhile, s = stop" if job else "")
               + (f"  [recorded in the drive from {rec['from']}]" if ev is not None else ""))
 
+    def rail_jog(self, d, secs):
+        """Panel ▲u / ▼d: a short timed move (no sensor needed) — e.g. the rail ran past an end sensor.
+        Position becomes unknown afterwards unless it ends on a sensor. Not inside a recorded drive."""
+        if self.rail is None:
+            print("[teleop] rail jog: no rail")
+            return
+        try:
+            secs = float(secs)
+        except (TypeError, ValueError):
+            secs = 0.0
+        if d not in ("u", "d") or not 0.05 <= secs <= 10.0:
+            print(f"[teleop] rail jog {d!r} {secs}: needs u/d and 0.05..10 s")
+            return
+        if self.path_rec is not None:
+            print("[teleop] rail jog NOT sent: a drive is being recorded (use x1..x4, or finish with w / j first)")
+            return
+        job, msg = self.rail.start(f"{d},{secs:g}")
+        print(f"[teleop] rail jog {'up (u)' if d == 'u' else 'down (d)'} {secs:g} s: {msg}"
+              + ("  — position unknown afterwards unless it stops on a sensor; s = stop" if job else ""))
+
     def rail_stop(self):
         if self.rail is None:
             return
@@ -1009,6 +1032,11 @@ class SpaceMouseTeleop:
         if self.gripper is None:
             print("[teleop] no gripper (--gripper)")
             return
+        now = time.monotonic()
+        if now - getattr(self, "_t_grip_key", 0.0) < 0.5:     # repeats (held key / repeated clicks) are dropped
+            self._t_grip_key = now
+            return
+        self._t_grip_key = now
         self.gripper.toggle()
         print(f"[teleop] gripper → {'OPEN' if self.gripper.is_open else 'GRIP/CLOSE'}")
 
@@ -1172,6 +1200,8 @@ class SpaceMouseTeleop:
             print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or s to stop it")
             return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
+        if self.last_station is None:
+            self.last_station = self._guess_last_station(st)     # e.g. right after a restart
         if self.last_station is not None and self.last_station.name != st.name:
             r = self.replay_transit(st)            # the recorded drive moves the rail where it was taught
             if r is not None:
@@ -1467,6 +1497,39 @@ class SpaceMouseTeleop:
                              rail0=rec.get("rail0"), rail_events=rec.get("rail_events"))
         print(f"[teleop] transit path {rec['from']} → {st_to.name} saved: {t_out[-1]:.1f} s of drive "
               f"({len(q_out)} pts, {len(q)-k} trailing samples replaced by the aligned descend) → {path}")
+
+    GUESS_TOL_RAD = 0.25                          # arm this close (joint norm) to a recorded drive = it is on it
+
+    def _guess_last_station(self, st_to):
+        """No station visited yet in this run (teleop restarted with the arm at pick_30, say): take the station
+        whose recorded drive to st_to passes closest to the arm, if the arm is on it. None = go straight."""
+        import stations as stn  # noqa: WPS433
+        q = np.asarray(self.s.q_meas, float)
+        best = None
+        for n in stn.list_stations():
+            if n == st_to.name:
+                continue
+            try:
+                rec, _ = stn.load_path_any(n, st_to.name)
+            except (OSError, ValueError, KeyError):
+                continue
+            if rec is None or len(rec["q"]) < 2:
+                continue
+            d = float(np.min(np.linalg.norm(np.asarray(rec["q"], float) - q, axis=1)))
+            if best is None or d < best[0]:
+                best = (d, n)
+        if best is None:
+            return None
+        if best[0] > self.GUESS_TOL_RAD:
+            print(f"[teleop] no station visited since the start, and the arm is {np.degrees(best[0]):.0f}° (joint norm) "
+                  f"from the nearest recorded drive to {st_to.name} ({best[1]}) — going straight to it")
+            return None
+        print(f"[teleop] no station visited since the start: the arm is on the recorded drive {best[1]} → {st_to.name} "
+              f"({np.degrees(best[0]):.1f}° away) — following it")
+        try:
+            return stn.Station.load(best[1])
+        except (OSError, ValueError):
+            return None
 
     def replay_transit(self, st_to):
         """Follow the recorded drive from the last station to st_to (sped up), then align."""
