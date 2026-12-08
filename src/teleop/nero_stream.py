@@ -374,10 +374,12 @@ class NeroStreamer:
 
         return self._loop(T, fn, abort)
 
-    def follow_joint_path(self, q_path, t_path, speedup=3.0, qdot_max=1.2, abort=None, log=None):
+    def follow_joint_path(self, q_path, t_path, speedup=3.0, qdot_max=1.2, abort=None, log=None, rot_corr=None):
         """Replay a recorded joint trajectory (N x n joints, N times [s]) `speedup`
         times faster, capped so no joint exceeds qdot_max [rad/s]. First a short
         min-jerk move to the path start, then linear interpolation in time.
+        rot_corr(R, p, dt) → R_cmd (e.g. IMU leveling): the path is tilted onto R_cmd with one
+        damped differential-IK step from the recorded joints (TCP position kept, elbow stays on the path).
         Returns (ok, effective_speedup)."""
         q_path = np.asarray(q_path, float)
         t_path = np.asarray(t_path, float) - float(t_path[0])
@@ -398,6 +400,8 @@ class NeroStreamer:
         def fn(s):
             t = s * t_path[-1]
             q = np.array([np.interp(t, t_path, q_path[:, j]) for j in range(q_path.shape[1])])
+            if rot_corr is not None:
+                q = self._tilt_joints(q, rot_corr)
             self.send_joints(q)
             return True
 
@@ -405,6 +409,18 @@ class NeroStreamer:
         self.R, self.p = self.fk(self.q_cmd)
         self.R_sent = self.R.copy()
         return ok, eff
+
+    def _tilt_joints(self, q, rot_corr):
+        """q of a recorded path → q whose TCP has the orientation rot_corr asks for, same position."""
+        R, p = self.fk(q)
+        R_cmd = rot_corr(R, p, self.dt)
+        w = log_rot(R_cmd @ R.T)
+        if float(np.linalg.norm(w)) < 1e-5:
+            return q
+        J = self.model.jac_tcp(q, self.R_t, self.t_t)
+        err = np.concatenate([np.zeros(3), w])
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), err)
+        return q + dq
 
     def hold(self, seconds=0.3, tol=0.01):
         """Keep streaming the current target until the arm settles (or timeout).

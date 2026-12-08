@@ -525,6 +525,11 @@ class SpaceMouseTeleop:
                 self.s.R = orthonormalize(self.level_ctrl.R_corr @ self.s.R)
             self.level_ctrl.reset()
         self._f0 = self._horizontal_forward(self.R)       # yaw reference for the HUD
+        if self.level_frozen:
+            # the hold's "hover" is where the automatic move ended, not where it began: otherwise a go-back /
+            # replay of 20-60 cm released the hold right after the tag alignment (IMU loop re-tilted the tool
+            # before d — place accuracy, 2026-12-08)
+            self._hold_p = self.p.copy()
         tilt = self._tilt(self.R)
         if self.locked and tilt > math.radians(10):
             self.locked = False
@@ -1222,8 +1227,6 @@ class SpaceMouseTeleop:
             self._wizard_end()
             self._sync_target()
             print(f"[teleop] at {st.name} by joint replay ({'no tag snapshot' if st.anchor is None else 'no camera'}) — no align")
-            if self.imu_mode == "checkpoint":
-                self.level_checkpoint(f"at {st.name}")
             return
         out = va.return_and_align(self.s, self.detect_tags, st, self.T_tool_cam, self.pre_back, self.pre_up,
                                   fwd_tool, self.a_up_tool, log=print, transit_m=self.transit_m,
@@ -1250,8 +1253,6 @@ class SpaceMouseTeleop:
         print(f"[teleop] {st.name}: from the pre-pose {out['pre_cam_mm']:.1f} mm / {out['pre_cam_deg']:.1f}° away "
               f"(tag {out['anchor'].tag_id}) → align {res.iters} it → {tail}  "
               f"(TCP now {moved:.1f} mm from the taught pose) {'OK' if res.ok else 'FAIL: ' + res.reason}")
-        if self.imu_mode == "checkpoint":
-            self.level_checkpoint(f"at the hover of {st.name}")
 
     def teach_hover(self, kind="pick"):
         """h = PICK, j = PLACE: the TCP is at the grasp / place pose now (tag probably
@@ -1531,6 +1532,24 @@ class SpaceMouseTeleop:
         except (OSError, ValueError):
             return None
 
+    def _transit_leveler(self):
+        """IMU leveling for an automatic drive between stations (user 2026-12-08: IMU while moving, camera
+        at the station). Integrates only when the IMU is quasi-static (LevelController gates), so it trims
+        during slow parts / rail waits and keeps that tilt while fast. None = no IMU reference."""
+        if (self.level_ctrl is None or self.imu is None or self.level is None
+                or getattr(self.level, "u_ref_imu", None) is None):
+            return None
+        ctrl = self.level_ctrl
+        ctrl.reset()
+        last = {}
+
+        def rot_corr(R, p, dt):
+            v = float(np.linalg.norm(p - last["p"])) / dt if "p" in last else 0.0
+            w = float(np.linalg.norm(log_rot(R @ last["R"].T))) / dt if "R" in last else 0.0
+            last["p"], last["R"] = p, R
+            return ctrl.update(self.imu.latest(), R, v, w, dt)
+        return rot_corr
+
     def replay_transit(self, st_to):
         """Follow the recorded drive from the last station to st_to (sped up), then align."""
         import stations as stn  # noqa: WPS433
@@ -1553,6 +1572,7 @@ class SpaceMouseTeleop:
             return False
         n_ev = len(rail_path.events(rec))
         eff = self.replay_speed
+        lev = self._transit_leveler()             # IMU ON while driving between stations, OFF at the station
 
         def follow_smooth(t, q):
             nonlocal eff
@@ -1562,18 +1582,23 @@ class SpaceMouseTeleop:
                                                  qddot_max=self.replay_qddot, dt=self.s.dt)
                 print(f"[teleop]   smoothed: {info['waypoints']} waypoints, {info['duration_s']:.1f} s "
                       f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path")
-                ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print)
+                ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print,
+                                                   rot_corr=lev)
             else:
-                ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print)
+                ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print, rot_corr=lev)
             return ok
 
         def follow_raw(t, q):                      # while the rail runs: the taught motion at the taught pace
-            ok, _ = self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=print)
+            ok, _ = self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=print, rot_corr=lev)
             return ok
 
         self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: {'smoothed' if self.replay_smooth else f'x{self.replay_speed:.0f}'} drive, "
                            f"recorded {rec['t'][-1]:.1f} s" + (f", {n_ev} rail move(s) at the taught points" if n_ev else ""))
         ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=print)
+        if lev is not None:
+            corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
+            self.level_ctrl.reset()                # the tilt is in the streamed joints now; IMU off from here (camera)
+            print(f"[teleop]   IMU leveling during the drive: {corr:.2f}° at the end — now OFF, the tag takes over")
         self.s.hold(0.4)
         if not ok:
             self._wizard_end()
@@ -1594,8 +1619,6 @@ class SpaceMouseTeleop:
         tail = (f"{np.linalg.norm(sc[1])*1e3:.2f} mm / {math.degrees(np.linalg.norm(sc[2])):.2f}°" if sc else "tag not seen")
         print(f"[teleop] {st_to.name}: drive replayed{' (smoothed)' if self.replay_smooth else f' x{eff:.1f}'} → align "
               f"{res.iters if res else 0} it → {tail}  {'OK' if (res and res.ok) else ('FAIL: ' + res.reason if res else 'no camera')}")
-        if self.imu_mode == "checkpoint":
-            self.level_checkpoint(f"at the hover of {st_to.name}")
         return True
 
     def descend(self):
@@ -1610,8 +1633,7 @@ class SpaceMouseTeleop:
             return                                  # never fall back to a blind descent when the view is missing
         self._wizard_begin(f"DESCEND to the grasp pose of {st.name}" + (" (camera-guided)" if st.anchors_grasp and self.camera is not None else ""))
         if self.imu_mode == "checkpoint":
-            self.level_checkpoint(f"before descending into {st.name}", force=True)
-            self._fold_trim()
+            self._fold_trim()                       # no leveling here: the hover was camera-aligned last
         self._freeze_level("entering the jig")
         if st.plate_reference is not None:
             from plate_vision import approach
@@ -1643,14 +1665,23 @@ class SpaceMouseTeleop:
         if st is None or st.T_pre_grasp is None:
             print("[teleop] no approach stored for the last station")
             return
-        self._wizard_begin(f"LIFT back to the hover pose of {st.name}")
+        self._wizard_begin(f"LIFT back to the hover pose of {st.name}" + (" (then tag-aligned)" if st.anchor is not None and self.camera is not None else ""))
         self._freeze_level("leaving the jig")
         ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.01, w=0.1)
         self.s.hold(0.3)
+        res = None
+        if ok and st.anchor is not None and self.camera is not None:
+            # back at the hover: the tag (not the IMU) puts it exactly on the taught hover view
+            res = va.align(self.s, self.detect_tags, st, self.T_tool_cam, log=print)
+            self.s.hold(0.2)
         self._wizard_end()
         self._sync_target()
-        self._release_level("back at the hover pose")
-        print(f"[teleop] back at the hover pose of {st.name}" if ok else f"[teleop] lift rejected: {self.s.last_reject}")
+        # IMU stays OFF at the station; it comes back when you drive away (> hold_release_m) or on the next drive
+        if not ok:
+            print(f"[teleop] lift rejected: {self.s.last_reject}")
+        else:
+            print(f"[teleop] back at the hover pose of {st.name}"
+                  + (f" → tag align {res.iters} it {'OK' if res.ok else 'FAIL: ' + res.reason}" if res is not None else ""))
 
     def set_approach(self):
         import stations as stn  # noqa: WPS433
@@ -2272,7 +2303,7 @@ def main():
             imu.R_imu_tool = np.asarray(level.R_tool_imu, float).T       # consistent with the stored mount calibration
         print(f"[teleop] IMU on {a.imu}: {imu.rate_hz():.0f} Hz, "
               f"{'calibrated' if setup.imu_calibrated else 'NOT calibrated — press i (flat), then k'}; "
-              f"real-time correction {'CHECKPOINT mode (--imu-checkpoint: at hovers, before d, key L)' if a.imu_checkpoint else ('ON (--imu-loop)' if a.imu_loop else 'OFF — FK only, IMU calibrates (i/k) and monitors')}")
+              f"real-time correction {'CHECKPOINT mode (--imu-checkpoint: key L only; station moves / d / g / u use the camera, never the IMU)' if a.imu_checkpoint else ('ON (--imu-loop)' if a.imu_loop else 'OFF — FK only, IMU calibrates (i/k) and monitors')}")
         if imu.rate_hz() < 50:
             print("[teleop] IMU rate is low — tools/wt901c_check.py --set-rate 200 --set-bandwidth 98")
     gripper = None

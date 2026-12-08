@@ -125,14 +125,18 @@ python src/demo/run_demo.py --recipe src/data/recipes/pick_7_place_8.json --came
 
 **IMU 수평 보정: 체크포인트 모드 (`--imu-checkpoint`, 기본)** — 운전 중 연속 루프 대신, 중요한 순간에만 한 번씩 수평을 맞추고 그 보정을 유지
 ```bash
-bash tools/start.sh --camera --view --xl430 --imu-checkpoint   # 스테이션 도착(hover)·리플레이 정렬 직후, d 직전에 각각 1회 레벨링
+bash tools/start.sh --camera --view --xl430 --imu-checkpoint   # 자동 레벨링 없음 — 키 L 로만. 스테이션 이동·정렬·d/g/u 는 카메라만 (2026-12-08)
 # 키 L: 지금 자리에서 한 번 레벨링 (FREE 모드·루프 HELD 중에도 동작)
 bash tools/start.sh ... --imu-loop                              # 기존 연속 루프(LOCK 중 정지 시마다 적분)
 ```
 체크포인트: 팔이 선 상태로 IMU 적분기(gain 2/s)를 돌려 기울기가 0.15° 아래로 0.3 s 유지되면(최대 2.5 s) 보정을 목표 자세에
 접어 넣고 멈춥니다. 로그 `[level] checkpoint at the hover of place_8: tilt 1.63° → 0.12° in 0.9 s, attitude corrected 1.5°`.
 연속 루프는 스테이션 이동·태그 정렬·d/g/u 동안 원래 HELD 상태라서 실제로 수평이 필요한 hover 에서는 보정이 없었는데,
-체크포인트 모드는 바로 그 지점을 채웁니다. `run_demo.py --imu-checkpoint` 도 같은 동작(goto 도착·approach 직전).
+체크포인트 모드는 바로 그 지점을 채웁니다. **2026-12-08 사용자 결정 — IMU 는 이동 중에만, 스테이션에선 태그만:**
+픽 버튼 → 태그 정렬(IMU 끔) → `d` 태그 보며 하강 → `u` 올린 뒤 태그로 hover 재정렬(IMU 끔) →
+플레이스 버튼 → **녹화 경로 재생 중엔 IMU 수평 보정 켬**(기록된 관절 경로를 그 자세로 살짝 기울여 재생, TCP 위치·팔꿈치는 경로 그대로;
+IMU 가 정지 상태일 때만 적분 — 느린 구간·레일 대기 중에 맞추고 빠를 땐 유지) → 도착하면 IMU 끄고 태그 정렬 → `d`/`u` 태그.
+퍽으로 4 cm 넘게 움직이면(`--imu-loop`일 때) 실시간 루프가 다시 켜짐. 체크포인트 모드의 자동 레벨링(정렬 뒤·d 직전)은 없앰 — 키 L 만.
 
 **스테이션 간 이동 충돌 회피 (`--transit-mm`, D405 깊이 가드)** — `b`/`1~9`/레시피 `return` 에 적용
 1. 출발·도착 중 높은 쪽보다 `--transit-mm`(기본 150 mm) 위로 수직 상승 → 카메라가 진행 방향을 보도록 요(yaw) 회전 →

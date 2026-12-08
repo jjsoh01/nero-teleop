@@ -73,7 +73,7 @@ class Demo:
         self.stations_dir = stations_dir or stn.STATIONS_DIR
         self.T_tool_cam = T_tool_cam
         self.level_ctrl, self.imu = level_ctrl, imu
-        self.imu_mode = imu_mode                  # "continuous" | "checkpoint" (level once at arrival / before approach)
+        self.imu_mode = imu_mode                  # "continuous" | "checkpoint" (no automatic leveling; stations use the camera)
         self.confirm = confirm or (lambda msg: True)
         self.log = log
         self.plate_detector = self.plate_camera = None
@@ -188,10 +188,7 @@ class Demo:
         self.s.R = st.R_np.copy()
         self.s.p = st.p_np.copy()
         self._set_leveling(st.locked)
-        if ok and st.locked and self.imu_mode == "checkpoint":
-            self.s.hold(0.3)
-            self.level_checkpoint(f"at {st.name}")
-        return ok
+        return ok                                     # no IMU checkpoint at stations: the camera aligns (2026-12-08)
 
     def return_to(self, st, pre_back=None, pre_up=None, **kw):
         """A recorded drive from the previous station (teleop h → drive → h) is replayed
@@ -269,8 +266,7 @@ class Demo:
         if st.T_pre_grasp is None:
             self.log(f"[demo] {st.name} has no approach — skipping")
             return True
-        if self.imu_mode == "checkpoint":
-            self.level_checkpoint(f"before approaching {st.name}")
+        # no IMU checkpoint here: the hover was camera-aligned last (user decision 2026-12-08)
         if getattr(st, "plate_reference", None) is not None:   # grid-slot views have no such field
             from plate_vision import approach
             self._set_leveling(False)
