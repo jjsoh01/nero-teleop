@@ -25,7 +25,7 @@ import rail_remote as rr  # noqa: E402
 class FakeUno:
     """Serial stand-in that behaves like the measured firmware (2026-12-05):
     banner + status on open, the first relayed command after a reset answered 'Unknown' (no motion),
-    `?` status lines, 'SWn 도착. 정지.' on arrival. Position x: SW1 = 0, SW2 = 1, SW3 = 2."""
+    `?` status lines, 'SWn 도착. 정지.' on arrival. Position x: SW1 = 0, SW2 = 1, SW3 = 2, SW4 = 3."""
 
     port = "fake-uno"
 
@@ -38,7 +38,7 @@ class FakeUno:
         self.lock = threading.Lock()
         self.written = []
         self.closed = False
-        self._emit("레일 지휘 v4 (포토센서).  ? / m / sw1~3 / u,sw2 / d,sw2 / u,10 / d,10 / s")
+        self._emit("레일 지휘 v4 (포토센서).  ? / m / sw1~4 / u,sw2 / d,sw2 / u,10 / d,10 / s")
         self._emit(self._status())
 
     # -- simulation ---------------------------------------------------------------
@@ -46,16 +46,16 @@ class FakeUno:
         self.out += (line + "\r\n").encode("utf-8")
 
     def _sensor(self):
-        for i in range(3):
+        for i in range(4):
             if abs(self.x - i) < 0.03:
                 return f"SW{i + 1}"
         return None
 
     def _status(self):
         s = self._sensor()
-        flags = "  ".join(f"SW{i + 1}(D{i + 2}):{'가려짐' if s == f'SW{i + 1}' else '안가려짐'}" for i in range(3))
+        flags = "  ".join(f"SW{i + 1}(D{i + 2}):{'가려짐' if s == f'SW{i + 1}' else '안가려짐'}" for i in range(4))
         state = "정지 상태" if self.dir == 0 else f"이동 중 {'d(CW)' if self.dir > 0 else 'u(CCW)'} -> {self.target or 'time'}"
-        return f"{flags}  | u끝=SW1 d끝=SW3 | 위치: {s or '모름'} | {state}"
+        return f"{flags}  | u끝=SW1 d끝=SW4 | 위치: {s or '모름'} | {state}"
 
     def _advance(self):
         now = time.monotonic()
@@ -63,7 +63,7 @@ class FakeUno:
         if self.dir == 0 or self.stuck:
             return
         x0 = self.x
-        self.x = min(2.0, max(0.0, self.x + self.dir * self.speed * dt))
+        self.x = min(3.0, max(0.0, self.x + self.dir * self.speed * dt))
         if self.target is not None:
             k = int(self.target[2]) - 1
             if (x0 - k) * (self.x - k) <= 0 or abs(self.x - k) < 0.03:
@@ -92,7 +92,7 @@ class FakeUno:
             return
         sgn = 1 if d == "d" else -1
         if arg.startswith("sw"):
-            if (sgn < 0 and self._sensor() == "SW1") or (sgn > 0 and self._sensor() == "SW3"):
+            if (sgn < 0 and self._sensor() == "SW1") or (sgn > 0 and self._sensor() == "SW4"):
                 self._emit(f"이미 {d}쪽 끝({self._sensor()})에 있음. {d} 방향으로 더 못 감.")
                 return
             self._emit(f"-> 메가: {d},60")
@@ -152,14 +152,18 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(rr.plan_move("sw2", "SW1"), ("d,sw2", "SW2", None))
         self.assertEqual(rr.plan_move("1", "SW3"), ("u,sw1", "SW1", None))
         self.assertEqual(rr.plan_move("sw2", "SW2"), (None, "SW2", None))
-        self.assertEqual(rr.plan_move("sw3", None), ("d,sw3", "SW3", None))
+        self.assertEqual(rr.plan_move("sw4", None), ("d,sw4", "SW4", None))
+        self.assertEqual(rr.plan_move("sw4", "SW2"), ("d,sw4", "SW4", None))
+        self.assertEqual(rr.plan_move("sw3", "SW4"), ("u,sw3", "SW3", None))
+        self.assertIsNotNone(rr.plan_move("sw3", None)[2])                  # middle sensor, position unknown
+        self.assertEqual(rr.parse_status("… | u끝=SW1 d끝=SW4 | 위치: SW4 | 정지 상태"), ("SW4", False))
         self.assertEqual(rr.plan_move("sw1", None), ("u,sw1", "SW1", None))
         cmd, tgt, err = rr.plan_move("sw2", None)
         self.assertIsNone(cmd)
         self.assertIn("unknown", err)
         self.assertEqual(rr.plan_move("D,3", "SW1"), ("d,3", None, None))
         with self.assertRaises(ValueError):
-            rr.plan_move("sw4", "SW1")
+            rr.plan_move("sw5", "SW1")
 
 
 class UnoDriverTest(unittest.TestCase):
@@ -221,6 +225,10 @@ class UnoDriverTest(unittest.TestCase):
             ok, msg = rail.goto("sw3")
             self.assertTrue(ok)                               # already there: nothing sent
             self.assertIn("already", msg)
+            ok, msg = rail.goto("sw4", timeout=6)            # the new d end (2026-12-08)
+            self.assertTrue(ok, msg)
+            self.assertEqual(rail.pos, "SW4")
+            self.assertIn("d,sw4", fake.written)
         finally:
             rail.close()
 

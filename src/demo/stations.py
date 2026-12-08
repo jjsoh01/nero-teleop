@@ -59,7 +59,7 @@ class Station:
     saved_at: str = field(default_factory=lambda: _dt.datetime.now().isoformat(timespec="seconds"))
 
     plate_reference: dict | None = None     # measured at a markerless plate pick hover
-    rail: str | None = None                 # rail sensor ("SW1".."SW3") the rail stood at when taught; None = no rail
+    rail: str | None = None                 # rail sensor ("SW1".."SW4") the rail stood at when taught; None = no rail
 
     # -- numpy views ---------------------------------------------------------
     @property

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Linear rail (Arduino Uno "레일 지휘 v4", 3 photo sensors) for the teleop and the recipe runner.
+"""Linear rail (Arduino Uno "레일 지휘", 4 photo sensors SW1..SW4 since 2026-12-08) for the teleop and the recipe runner.
 
 The Uno may sit on the desktop PC (distributed setup) or on the Jetson itself:
 
@@ -12,9 +12,9 @@ Firmware facts (measured 2026-12-05 on the real Uno):
   * opening the port resets the Uno; it prints a banner + one status line.
   * the FIRST motion command after a reset is answered "Unknown. u,<sec> / d,<sec> / s" and the rail
     does not move — so every opener sends one "s" first (primer) and swallows that answer.
-  * `?` prints  "SW1(D2):가려짐 ... | 위치: SW1 | 정지 상태"   (위치: SW1..SW3 | 모름 ; 정지 상태 | 이동 중 ...)
+  * `?` prints  "SW1(D2):가려짐 ... | 위치: SW1 | 정지 상태"   (위치: SW1..SW4 | 모름 ; 정지 상태 | 이동 중 ...)
     and works during a move. A sensor move ends with "SW1 도착. 정지.".
-  * sensor moves are given WITH a direction: u,swN / d,swN (SW1 = u end, SW3 = d end).
+  * sensor moves are given WITH a direction: u,swN / d,swN (SW1 = u end, SW4 = d end).
     SW1 → SW2 takes ~35 s; the firmware itself caps a move at 60 s.
 
 Wire (same framing as vision_link, its own TCP port, so a vision outage does not stop the rail):
@@ -29,7 +29,7 @@ how it was reached, measured in seconds of travel from a sensor ("dead reckoning
     "SW1 d12.30:SW2 u4.00:SW1" then 4 s back up toward SW1
 `s` during a sensor move (or a timed move) turns the position into such a spot instead of
 "unknown". goto(spot) reproduces it: the anchor sensor, then the same timed moves (u,<s> / d,<s>).
-The ":SWn" part bounds the spot, so x1/x2/x3 from it still know their direction.
+The ":SWn" part bounds the spot, so x1..x4 from it still know their direction.
 """
 from __future__ import annotations
 
@@ -39,10 +39,10 @@ import socket
 import threading
 import time
 
-SENSORS = ("SW1", "SW2", "SW3")            # SW1 = u (up) end, SW3 = d (down) end
+SENSORS = ("SW1", "SW2", "SW3", "SW4")     # SW1 = u (up) end, SW4 = d (down) end (SW4 added 2026-12-08)
 MOVE_TIMEOUT_S = 75.0                      # firmware caps a sensor move at 60 s
-_STATUS = re.compile(r"위치:\s*(SW[123]|모름)\s*\|\s*(정지 상태|이동 중)")
-_ARRIVED = re.compile(r"(SW[123])\s*도착")
+_STATUS = re.compile(r"위치:\s*(SW[1-4]|모름)\s*\|\s*(정지 상태|이동 중)")
+_ARRIVED = re.compile(r"(SW[1-4])\s*도착")
 _ACK = re.compile(r"\bC?CW\s+[\d.]+\s*sec")
 
 
@@ -63,13 +63,13 @@ def normalize_target(target):
         return t
     if re.fullmatch(r"[UD],\d+(\.\d+)?", t):
         return None
-    raise ValueError(f"rail target {target!r}: use sw1 / sw2 / sw3 (or u,<s> / d,<s>)")
+    raise ValueError(f"rail target {target!r}: use sw1 .. sw4 (or u,<s> / d,<s>)")
 
 
 def plan_move(target, pos):
     """→ (firmware command | None if already there, target sensor | None, error | None).
     Sensor moves always carry a direction (u,swN / d,swN), worked out from the known position.
-    Position unknown: sw1 / sw3 are ends (always reachable in their own direction), sw2 is refused."""
+    Position unknown: sw1 / sw4 are ends (always reachable in their own direction), sw2 / sw3 are refused."""
     tgt = normalize_target(target)
     if tgt is None:                                              # timed move: pass through
         return str(target).strip().lower(), None, None
@@ -86,17 +86,17 @@ def plan_move(target, pos):
             d = "d"
         else:
             return None, tgt, (f"rail stands between {SENSORS[lo]} and {SENSORS[hi]} — which side of {tgt} is "
-                               f"unknown; send it to an end first (x1 = SW1 or x3 = SW3)")
+                               f"unknown; send it to an end first (x1 = SW1 or x4 = SW4)")
     elif tgt == "SW1":
         d = "u"
-    elif tgt == "SW3":
+    elif tgt == SENSORS[-1]:
         d = "d"
     else:
-        return None, tgt, "rail position unknown — send it to an end first (x1 = SW1 or x3 = SW3)"
+        return None, tgt, "rail position unknown — send it to an end first (x1 = SW1 or x4 = SW4)"
     return f"{d},{tgt.lower()}", tgt, None
 
 
-_SEG = re.compile(r"([ud])(\d+(?:\.\d+)?):(SW[123])")
+_SEG = re.compile(r"([ud])(\d+(?:\.\d+)?):(SW[1-4])")
 NEEDS_GOTO = "needs goto"
 
 
@@ -263,7 +263,7 @@ class UnoRail:
 
     def move(self, cmd, target=None, timeout=MOVE_TIMEOUT_S, cancel=None, poll_s=1.0):
         """Send one motion command and wait until the rail stands still again.
-        target = 'SW1'..'SW3' (ok only when that sensor is reached) or None (timed move: ok when stopped).
+        target = 'SW1'..'SW4' (ok only when that sensor is reached) or None (timed move: ok when stopped).
         → (ok, message). Timeout / cancel send `s`."""
         with self._mlock:
             t_send = time.monotonic()

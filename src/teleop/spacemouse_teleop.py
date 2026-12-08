@@ -385,7 +385,7 @@ class SpaceMouseTeleop:
         self._last_overlay = 0.0
         self._last_tags = {}
         self.rail = None                          # rail_remote.RailRemote / RailLocal (--rail-listen / --rail-port)
-        self._rail_armed_t = 0.0                  # x pressed: the next 1/2/3 within 3 s moves the rail
+        self._rail_armed_t = 0.0                  # x pressed: the next 1..4 within 3 s moves the rail
         self.control = None                       # control_link.ControlServer (--control-listen, tools/gui_pc.py)
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
@@ -851,10 +851,10 @@ class SpaceMouseTeleop:
                 # it must not send the arm to a station
                 if self.rail is None:
                     print(f"[teleop] x{k}: no rail — ignored (the arm does not move)")
-                elif k in "123":
+                elif k in "1234":
                     self.rail_key(k)
                 else:
-                    print(f"[teleop] x{k}: rail sensors are 1 / 2 / 3 — ignored")
+                    print(f"[teleop] x{k}: rail sensors are 1 / 2 / 3 / 4 — ignored")
                 return
         if k in actions:
             actions[k]()
@@ -891,12 +891,12 @@ class SpaceMouseTeleop:
 
     # ---- rail -------------------------------------------------------------------
     def rail_arm(self):
-        """x: the next key 1 / 2 / 3 (within 3 s) sends the rail to that photo sensor."""
+        """x: the next key 1 / 2 / 3 / 4 (within 3 s) sends the rail to that photo sensor."""
         self._rail_armed_t = time.monotonic()     # also with no rail: the digit after x is swallowed, not a tag id
         if self.rail is None:
             print("[teleop] no rail — start with --rail-listen HOST:PORT (Uno on the PC, tools/rail_pc.py) or --rail-port auto")
             return
-        print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3 (down end) within 3 s;  s = stop")
+        print(f"[teleop] rail ({self.rail.status_line()}): 1 = SW1 (up end)  2 = SW2  3 = SW3  4 = SW4 (down end) within 3 s;  s = stop")
 
     def rail_key(self, k):
         rec = self.path_rec
@@ -2028,7 +2028,7 @@ def _parse():
     vg.add_argument("--vision-source", default="d405",
                     help="d405 (default) | synthetic (rendered tag, for dry runs) | COLOR.png[,DEPTH16.png]")
     vg.add_argument("--camera-fps", type=int, default=30, help="D405 frame rate (5/15/30 at 1280x720)")
-    rg = ap.add_argument_group("linear rail (Arduino Uno, photo sensors SW1..SW3; keys x1/x2/x3, s = stop)")
+    rg = ap.add_argument_group("linear rail (Arduino Uno, photo sensors SW1..SW4; keys x1..x4, s = stop)")
     rg.add_argument("--rail-listen", metavar="HOST:PORT", default=None,
                     help="the Uno is on the PC: tools/rail_pc.py --jetson HOST:PORT connects here (e.g. 192.168.50.2:5811)")
     rg.add_argument("--rail-peer", metavar="IP", default=None, help="accept the rail PC only from this IP (default: --vision-peer)")

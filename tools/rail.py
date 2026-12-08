@@ -4,7 +4,7 @@
 exactly like the Arduino serial monitor does, so the IDE monitor must be CLOSED.
 
     python tools/rail.py status                 # sensors / position / running?
-    python tools/rail.py sw2                     # move to photo sensor 2 (sw1 = top end, sw3 = bottom end)
+    python tools/rail.py sw2                     # move to photo sensor 2 (sw1 = top end, sw4 = bottom end)
     python tools/rail.py u 10                    # up for 10 s        (d 10 = down for 10 s)
     python tools/rail.py u sw2                   # up until sensor 2  (d sw2 = down until sensor 2)
     python tools/rail.py stop                    # s
@@ -12,7 +12,7 @@ exactly like the Arduino serial monitor does, so the IDE monitor must be CLOSED.
     python tools/rail.py                         # interactive: keeps the port open (no Uno reset per command)
 
 Protocol: /dev/ttyACM0 (Arduino Uno), 9600 baud, one command per line. Firmware help (`?`):
-    ? / m / sw1~3 / u,sw2 / d,sw2 / u,10 / d,10 / s          (number = seconds)
+    ? / m / sw1~4 / u,sw2 / d,sw2 / u,10 / d,10 / s          (number = seconds)
 Opening the port resets the Uno (DTR) and it prints a banner for ~2 s; the CLI waits that out.
 The first command after that reset is answered "Unknown" and does nothing, so the CLI sends one `s`
 first (primer). Give sensor moves a direction: u,sw1 / d,sw2 (bare sw2 leaves it to the firmware).
@@ -131,18 +131,18 @@ def build_cmd(args):
         return "?", 1.0
     if a[0] in ("stop", "s"):
         return "s", 0.8
-    if a[0] in ("sw1", "sw2", "sw3"):
+    if a[0] in ("sw1", "sw2", "sw3", "sw4"):
         return a[0], 75.0
     if a[0] in ("u", "d", "up", "down"):
         if len(a) < 2:
             raise SystemExit("u/d needs a target: seconds (u 10) or a sensor (u sw2)")
         tgt = a[1]
-        if tgt in ("sw1", "sw2", "sw3"):
+        if tgt in ("sw1", "sw2", "sw3", "sw4"):
             return f"{a[0][0]},{tgt}", 75.0
         try:
             sec = float(tgt)
         except ValueError as e:
-            raise SystemExit(f"'{tgt}' is neither seconds nor sw1/sw2/sw3") from e
+            raise SystemExit(f"'{tgt}' is neither seconds nor sw1..sw4") from e
         return f"{a[0][0]},{int(sec) if sec == int(sec) else sec}", sec + 1.5
     if a[0] == "raw":
         return " ".join(args[1:]), 3.0
@@ -152,7 +152,7 @@ def build_cmd(args):
 
 
 def interactive(rail):
-    print("rail> commands: status | sw1 sw2 sw3 | u <s|swN> | d <s|swN> | stop | raw <cmd> | quit")
+    print("rail> commands: status | sw1 sw2 sw3 sw4 | u <s|swN> | d <s|swN> | stop | raw <cmd> | quit")
     while True:
         try:
             line = input("rail> ").strip()
@@ -176,7 +176,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--port", default=None, help="serial port (default: first /dev/serial/by-id/usb-Arduino*)")
-    ap.add_argument("words", nargs="*", help="status | sw1..3 | u <s|swN> | d <s|swN> | stop | raw <cmd>")
+    ap.add_argument("words", nargs="*", help="status | sw1..4 | u <s|swN> | d <s|swN> | stop | raw <cmd>")
     a = ap.parse_args()
     rail = Rail(a.port)
     try:

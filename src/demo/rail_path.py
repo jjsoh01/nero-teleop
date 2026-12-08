@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Rail moves inside a recorded drive (the arm rides ON the rail, 2026-12-05).
 
-While a drive is recorded (h / j / w), every x1..x3 is stored as an event on the sample index:
+While a drive is recorded (h / j / w), every x1..x4 is stored as an event on the sample index:
     {"i_s": sample where the rail was commanded, "i_d": sample where it arrived,
      "from": "SW2", "to": "SW1", "t_s", "t_d", "ok": true}
 and the path file carries "rail0" = the rail sensor when the recording started.
