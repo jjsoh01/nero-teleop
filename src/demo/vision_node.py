@@ -28,7 +28,8 @@ import vision_link as vl  # noqa: E402
 
 class VisionNode:
     def __init__(self, jetson, plate_detector=None, plate_model_name=None, plate_device=None, view=False,
-                 rotate=180, save_dir=None, debug_delay=0.0, link_timeout=6.0, log=print, stream=None):
+                 rotate=180, save_dir=None, debug_delay=0.0, link_timeout=6.0, log=print, stream=None,
+                 stream_depth=True):
         self.addr = vl.parse_hostport(jetson)
         self.plate, self.plate_model_name, self.plate_device = plate_detector, plate_model_name, plate_device
         self.view, self.rotate, self.save_dir = view, rotate, save_dir
@@ -40,7 +41,9 @@ class VisionNode:
         self._window = "D405 tags (PC)"
         self.stream = None
         if stream:
-            self.stream = MjpegStream(vl.parse_hostport(stream, 8766), self._annotate, log=log)
+            self.stream = MjpegStream(vl.parse_hostport(stream, 8766),
+                                      self._annotate_with_depth if stream_depth else self._annotate,
+                                      log=log, width=1280 if stream_depth else 960)
 
     # ------------------------------------------------------------------ main loop
     def run(self, once=False):
@@ -89,14 +92,14 @@ class VisionNode:
             hdr, payload = vl.recv_msg(sock)
             if hdr.get("type") != "frame":
                 continue
-            result, color, tags, quad = self.process(hdr, payload)
+            result, color, tags, quad, depth = self.process(hdr, payload)
             vl.send_msg(sock, result)
             vl.send_msg(sock, dict(type="ready"))           # credit for the NEXT (newest) frame
             self.n_frames += 1
             now = time.monotonic()
             self._fps_t = [t for t in self._fps_t if now - t < 2.0] + [now]
             if self.stream is not None:
-                self.stream.offer(color, tags, quad, hdr, result)
+                self.stream.offer(color, tags, quad, hdr, result, depth)
             if self.view:
                 self._show(color, tags, quad, hdr, result)
 
@@ -130,7 +133,7 @@ class VisionNode:
         result = dict(type="result", id=hdr["id"], t_grab=hdr["t_grab"],
                       tags=vl.detections_to_wire(tags, self.det.size_for),
                       resolved={str(k): v for k, v in self.det.resolved.items()}, plate=plate_out, ms=ms)
-        return result, color, tags, quad
+        return result, color, tags, quad, depth
 
     # ------------------------------------------------------------------ window
     def _show(self, color, tags, quad, hdr, result):
@@ -145,7 +148,18 @@ class VisionNode:
         elif k == ord("q"):
             self.stop = True
 
-    def _annotate(self, color, tags, quad, hdr, result):
+    def _annotate_with_depth(self, color, tags, quad, hdr, result, depth=None):
+        """Stream view: annotated colour | aligned depth side by side (panel, 2026-12-09)."""
+        import cv2  # noqa: WPS433
+        left = self._annotate(color, tags, quad, hdr, result)
+        if depth is None:
+            return left
+        right = depth_view(depth, self.rotate, cv2=cv2)
+        if right.shape[:2] != left.shape[:2]:
+            right = cv2.resize(right, (left.shape[1], left.shape[0]), interpolation=cv2.INTER_NEAREST)
+        return np.hstack([left, right])
+
+    def _annotate(self, color, tags, quad, hdr, result, depth=None):
         """Colour frame with tags, plate outline and the teleop's overlay lines (window and stream)."""
         import cv2  # noqa: WPS433
         from vision_d405 import draw_tags  # noqa: WPS433
@@ -160,6 +174,37 @@ class VisionNode:
                  + (f"  plate {ms['plate']:.0f} ms" if hdr.get("plate") else "")
                  + f"  tags: {', '.join(str(k) for k in sorted(tags)) or 'none'}"] + list(hdr.get("overlay") or []) + extra
         return draw_tags(img, tags, self.c_intr, self.det.size_for, self.rotate, lines, cv2=cv2)
+
+
+DEPTH_RANGE_M = (0.07, 0.50)          # D405 working range: colour scale of the depth view
+
+
+def depth_view(depth_m, rotate=0, rng=DEPTH_RANGE_M, cv2=None):
+    """Aligned depth [m] → BGR colour image (near = red, far = blue, no data = black), rotated like the
+    colour view, with the scale written on it."""
+    if cv2 is None:
+        import cv2  # noqa: WPS433
+    d = np.nan_to_num(np.asarray(depth_m, np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    valid = d > 0
+    t = np.clip((d - rng[0]) / (rng[1] - rng[0]), 0.0, 1.0)
+    img = cv2.applyColorMap((255 * (1.0 - t)).astype(np.uint8), cv2.COLORMAP_JET)
+    img[~valid] = 0
+    rot = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}.get(int(rotate) % 360)
+    if rot is not None:
+        img = cv2.rotate(img, rot)
+    cov = 100.0 * float(valid.mean()) if valid.size else 0.0
+    mid = d[d.shape[0] // 2 - 2:d.shape[0] // 2 + 3, d.shape[1] // 2 - 2:d.shape[1] // 2 + 3]
+    mid = mid[mid > 0]
+    txt = (f"depth {rng[0]*100:.0f}-{rng[1]*100:.0f} cm (red near, blue far)  valid {cov:.0f}%"
+           + (f"  centre {float(np.median(mid))*1e3:.0f} mm" if mid.size else "  centre -"))
+    s = max(0.5, img.shape[1] / 1280.0)
+    th = max(1, int(round(1.5 * s)))
+    (tw, tht), base = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * s, th)
+    cv2.rectangle(img, (4, 4), (16 + tw, 14 + tht + base), (0, 0, 0), -1)
+    cv2.putText(img, txt, (10, 8 + tht), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * s, (255, 255, 255), th, cv2.LINE_AA)
+    c = (img.shape[1] // 2, img.shape[0] // 2)
+    cv2.drawMarker(img, c, (255, 255, 255), cv2.MARKER_CROSS, int(20 * s), 1)
+    return img
 
 
 class MjpegStream:

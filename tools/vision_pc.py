@@ -25,6 +25,8 @@ def main():
     ap.add_argument("--view", action="store_true", help="live window with tags, plate outline and the teleop's overlay")
     ap.add_argument("--stream", metavar="HOST:PORT", default=None,
                     help="serve the same view as MJPEG (http://HOST:PORT/stream) for tools/gui_pc.py, e.g. 127.0.0.1:8766")
+    ap.add_argument("--stream-no-depth", action="store_true",
+                    help="stream only the colour view (default: colour | aligned depth side by side)")
     ap.add_argument("--view-rotate", type=int, default=180, choices=[0, 90, 180, 270])
     ap.add_argument("--plate-model", metavar="WEIGHTS", help="FastSAM .pt for plate stations (needs ultralytics here, not on the Jetson)")
     ap.add_argument("--plate-device", default="auto", help="cpu, cuda:0 or auto (= cuda:0 if torch sees a GPU, else cpu)")
@@ -46,7 +48,7 @@ def main():
         print(f"[vision-pc] FastSAM {a.plate_model} on {device}")
     node = VisionNode(a.jetson, plate, Path(a.plate_model).name if a.plate_model else None, device,
                       view=a.view, rotate=a.view_rotate, save_dir=a.save_dir, debug_delay=a.debug_delay,
-                      stream=a.stream)
+                      stream=a.stream, stream_depth=not a.stream_no_depth)
     try:
         node.run()
     except KeyboardInterrupt:
