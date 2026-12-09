@@ -824,9 +824,39 @@ class SpaceMouseTeleop:
         if not hits:
             print(f"[teleop] no station for tag {tid} (saved: {', '.join(stn.list_stations()) or 'none'})")
             return
-        if len(hits) > 1:
-            print(f"[teleop] tag {tid} has several stations {hits} — using {hits[0]}")
-        self.go_back_to_station(hits[0])
+        name = self._choose_station(hits) if len(hits) > 1 else hits[0]
+        self.go_back_to_station(name)
+
+    def _choose_station(self, hits):
+        """Several stations on one tag (pick_30 and place_30): the one with a recorded drive from the
+        station we are at (either direction), else the one we are at (re-align), else the other kind
+        (at a pick → the place, at a place → the pick), else the first."""
+        import stations as stn  # noqa: WPS433
+        cur = getattr(self.last_station, "name", None)
+        why, name = None, None
+        if cur is not None:
+            for n in hits:
+                if n == cur:
+                    continue
+                try:
+                    rec, _ = stn.load_path_any(cur, n)
+                except (OSError, ValueError, KeyError):
+                    rec = None
+                if rec is not None:
+                    why, name = f"recorded drive from {cur}", n
+                    break
+            if name is None and cur in hits:
+                why, name = "the station we are at", cur
+            if name is None:
+                want = "place_" if cur.startswith("pick_") else "pick_" if cur.startswith("place_") else None
+                for n in hits:
+                    if want and n.startswith(want):
+                        why, name = f"after {cur}", n
+                        break
+        if name is None:
+            why, name = "first", hits[0]
+        print(f"[teleop] tag has several stations {hits} — using {name} ({why})")
+        return name
 
     def _handle_keys(self):
         if self.keys is None and self.control is None:
