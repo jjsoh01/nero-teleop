@@ -1235,6 +1235,8 @@ class SpaceMouseTeleop:
             print(f"[teleop] rail still moving ({self.rail.status_line()}) — wait, or s to stop it")
             return
         self._freeze_level("station move + tag alignment use the arm's FK; IMU loop resumes after u")
+        if st.name.startswith("pick_"):
+            self._last_pick = st.name      # a place taught next (j, then w) joins this pick, also after a restart
         if self.last_station is None:
             self.last_station = self._guess_last_station(st)     # e.g. right after a restart
         if self.last_station is not None and self.last_station.name != st.name:
@@ -1456,9 +1458,12 @@ class SpaceMouseTeleop:
         """pick → mid (as driven) + reverse(place → mid) → pick → place, joined at the mid point."""
         import stations as stn  # noqa: WPS433
         pick = self._last_pick
-        if pick is None:
-            picks = [n for n in stn.list_stations() if n.startswith("pick_") and stn.load_path(n, "mid") is not None]
-            pick = picks[-1] if picks else None
+        if pick is None:                                     # newest pick → mid drive (not the last by name)
+            picks = [n for n in stn.list_stations() if n.startswith("pick_") and os.path.exists(stn.path_file(n, "mid"))]
+            pick = max(picks, key=lambda n: os.path.getmtime(stn.path_file(n, "mid"))) if picks else None
+            if pick is not None:
+                print(f"[teleop] no pick visited in this run — joining the newest pick → mid drive ({pick}); "
+                      f"go to the right pick (its tag key) or press h there first if that is wrong")
         A = stn.load_path(pick, "mid") if pick else None
         B = stn.load_path(place_name, "mid")
         if A is None:

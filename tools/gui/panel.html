@@ -241,7 +241,7 @@
     <div id="log"></div>
   </section>
 </main>
-<div id="cam"><img id="cam-img" alt="" crossorigin="anonymous"><div id="cam-msg">손목 카메라 — 비전 시작하면 표시</div>
+<div id="cam"><img id="cam-img" alt=""><div id="cam-msg">손목 카메라 — 비전 시작하면 표시</div>
   <div id="rec" title="RGB | 뎁스 | 3D 를 1920×360 띠 하나로 녹화 (각 640×360, 16:9) → .webm 다운로드. 녹화 중엔 이 탭을 앞에 둘 것"><label><input type="checkbox" id="rec-tc" checked> 시각</label><button id="rec-btn">● 녹화</button></div></div>
 </div>
 <div id="view">
@@ -420,10 +420,39 @@ const cam = (() => {
 // user's own 16:9 footage. Wall-clock time (optional) in the corner to line the two up.
 const rec = (() => {
   const W = 640, H = 360, FPS = 30;
-  const btn = $("rec-btn"), tc = $("rec-tc"), img = $("cam-img"), gl3d = $("gl");
+  const btn = $("rec-btn"), tc = $("rec-tc"), gl3d = $("gl");
   const cv = document.createElement("canvas"); cv.width = 3 * W; cv.height = H;
   const ctx = cv.getContext("2d");
   let mr = null, chunks = [], timer = null, t0 = 0, name = "";
+  // The <img> MJPEG can't be used: browsers draw only its first frame into a canvas. Read the stream
+  // ourselves (multipart, each part has Content-Length) and keep the newest frame as an ImageBitmap.
+  let latest = null, abort = null;
+  async function pull() {
+    if (!state.stream) return;
+    const ac = new AbortController(); abort = ac;
+    try {
+      const r = await fetch(state.stream + "?rec=" + Date.now(), {signal: ac.signal, cache: "no-store"});
+      const rd = r.body.getReader(), dec = new TextDecoder();
+      let buf = new Uint8Array(0);
+      const find = (b, from) => { for (let i = from; i + 3 < b.length; i++) if (b[i] === 13 && b[i+1] === 10 && b[i+2] === 13 && b[i+3] === 10) return i; return -1; };
+      for (;;) {
+        const {value, done} = await rd.read();
+        if (done) break;
+        const nb = new Uint8Array(buf.length + value.length); nb.set(buf); nb.set(value, buf.length); buf = nb;
+        for (;;) {
+          const he = find(buf, 0); if (he < 0) break;
+          const m = /Content-Length:\s*(\d+)/i.exec(dec.decode(buf.subarray(0, he)));
+          if (!m) { buf = buf.slice(he + 4); continue; }
+          const n = +m[1]; if (buf.length < he + 4 + n) break;
+          const jpg = buf.slice(he + 4, he + 4 + n); buf = buf.slice(he + 4 + n);
+          createImageBitmap(new Blob([jpg], {type: "image/jpeg"})).then((bm) => {
+            if (abort !== ac) { bm.close(); return; }
+            if (latest) latest.close(); latest = bm; }).catch(() => {});
+        }
+      }
+    } catch (e) { /* aborted / stream gone */ }
+    if (abort === ac && mr) setTimeout(pull, 1000);   // vision restarted mid-recording: reconnect
+  }
   const pad = (n, k = 2) => String(n).padStart(k, "0");
   const stamp = (d, sep) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${sep}${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   const cover = (src, sx, sy, sw, sh, dx) => {        // fill a 640x360 cell, centre-cropped to 16:9
@@ -434,12 +463,13 @@ const rec = (() => {
   const empty = (dx, text) => { ctx.fillStyle = "#000"; ctx.fillRect(dx, 0, W, H);
     ctx.fillStyle = "#666"; ctx.font = "20px system-ui"; ctx.textAlign = "center"; ctx.fillText(text, dx + W / 2, H / 2); ctx.textAlign = "left"; };
   function frame() {
-    const w = img.naturalWidth, h = img.naturalHeight;
+    if (mr && !abort && state.vision) pull();          // vision started after the recording
+    const src = latest, w = src ? src.width : 0, h = src ? src.height : 0;
     let camOk = false;
-    if (img.getAttribute("src") && w && h) {
+    if (state.vision && w && h) {
       try {
-        if (w / h > 2.5) { cover(img, 0, 0, w / 2, h, 0); cover(img, w / 2, 0, w / 2, h, W); }   // colour | depth
-        else { cover(img, 0, 0, w, h, 0); empty(W, "뎁스 없음 (--stream-no-depth)"); }
+        if (w / h > 2.5) { cover(src, 0, 0, w / 2, h, 0); cover(src, w / 2, 0, w / 2, h, W); }   // colour | depth
+        else { cover(src, 0, 0, w, h, 0); empty(W, "뎁스 없음 (--stream-no-depth)"); }
         camOk = true;
       } catch (e) { /* tainted / not decoded yet */ }
     }
@@ -458,9 +488,6 @@ const rec = (() => {
     const types = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
     const type = types.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
     if (!type) { toast("이 브라우저는 녹화(MediaRecorder)를 못 씀 — 크롬/파이어폭스"); return; }
-    frame();
-    try { cv.getContext("2d").getImageData(0, 0, 1, 1); }
-    catch (e) { toast("카메라 영상을 캔버스에 못 그림(CORS) — 비전 종료 → 시작 후 다시"); return; }
     chunks = []; t0 = Date.now(); name = `nero_aux_${stamp(new Date(t0), "_")}.webm`;
     mr = new MediaRecorder(cv.captureStream(FPS), {mimeType: type, videoBitsPerSecond: 8e6});
     mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
@@ -470,12 +497,15 @@ const rec = (() => {
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
       toast(`녹화 저장: ${name}`);
     };
+    pull();
     mr.start(1000);
     timer = setInterval(frame, 1000 / FPS);
     btn.classList.add("on");
   }
   function stop() {
     clearInterval(timer); timer = null;
+    if (abort) { abort.abort(); abort = null; }
+    if (latest) { latest.close(); latest = null; }
     if (mr && mr.state !== "inactive") mr.stop();
     mr = null; btn.classList.remove("on"); btn.textContent = "● 녹화";
   }
