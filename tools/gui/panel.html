@@ -17,6 +17,9 @@
   #cam { flex:1 1 50%; min-height:0; position:relative; border-top:1px solid var(--line); background:#000; }
   #cam img { width:100%; height:100%; object-fit:contain; display:block; }
   #cam-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); pointer-events:none; }
+  #rec { position:absolute; right:8px; top:8px; display:flex; gap:6px; align-items:center; font-size:12px; color:var(--dim); }
+  #rec button { padding:4px 10px; font-size:12px; }
+  #rec button.on { background:var(--bad); color:#fff; border-color:var(--bad); }
   #view { flex:1 1 50%; min-width:0; position:relative; border-left:1px solid var(--line); background:#0d0f12; }
   #view canvas { width:100%; height:100%; display:block; cursor:grab; }
   #view canvas:active { cursor:grabbing; }
@@ -238,7 +241,8 @@
     <div id="log"></div>
   </section>
 </main>
-<div id="cam"><img id="cam-img" alt=""><div id="cam-msg">손목 카메라 — 비전 시작하면 표시</div></div>
+<div id="cam"><img id="cam-img" alt="" crossorigin="anonymous"><div id="cam-msg">손목 카메라 — 비전 시작하면 표시</div>
+  <div id="rec" title="RGB | 뎁스 | 3D 를 1920×360 띠 하나로 녹화 (각 640×360, 16:9) → .webm 다운로드. 녹화 중엔 이 탭을 앞에 둘 것"><label><input type="checkbox" id="rec-tc" checked> 시각</label><button id="rec-btn">● 녹화</button></div></div>
 </div>
 <div id="view">
   <canvas id="gl"></canvas>
@@ -410,6 +414,73 @@ const cam = (() => {
     if (state.vision && !on) { on = true; msg.textContent = "카메라 영상 기다리는 중…"; start(); }
     else if (!state.vision && on) { on = false; img.removeAttribute("src"); msg.textContent = "손목 카메라 — 비전 시작하면 표시"; }
   } };
+})();
+
+// ---- recording: RGB | depth | 3D as one 1920x360 strip (each 640x360) → .webm, for editing under the
+// user's own 16:9 footage. Wall-clock time (optional) in the corner to line the two up.
+const rec = (() => {
+  const W = 640, H = 360, FPS = 30;
+  const btn = $("rec-btn"), tc = $("rec-tc"), img = $("cam-img"), gl3d = $("gl");
+  const cv = document.createElement("canvas"); cv.width = 3 * W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  let mr = null, chunks = [], timer = null, t0 = 0, name = "";
+  const pad = (n, k = 2) => String(n).padStart(k, "0");
+  const stamp = (d, sep) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${sep}${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const cover = (src, sx, sy, sw, sh, dx) => {        // fill a 640x360 cell, centre-cropped to 16:9
+    const r = W / H;
+    if (sw / sh > r) { const w = sh * r; sx += (sw - w) / 2; sw = w; } else { const h = sw / r; sy += (sh - h) / 2; sh = h; }
+    ctx.drawImage(src, sx, sy, sw, sh, dx, 0, W, H);
+  };
+  const empty = (dx, text) => { ctx.fillStyle = "#000"; ctx.fillRect(dx, 0, W, H);
+    ctx.fillStyle = "#666"; ctx.font = "20px system-ui"; ctx.textAlign = "center"; ctx.fillText(text, dx + W / 2, H / 2); ctx.textAlign = "left"; };
+  function frame() {
+    const w = img.naturalWidth, h = img.naturalHeight;
+    let camOk = false;
+    if (img.getAttribute("src") && w && h) {
+      try {
+        if (w / h > 2.5) { cover(img, 0, 0, w / 2, h, 0); cover(img, w / 2, 0, w / 2, h, W); }   // colour | depth
+        else { cover(img, 0, 0, w, h, 0); empty(W, "뎁스 없음 (--stream-no-depth)"); }
+        camOk = true;
+      } catch (e) { /* tainted / not decoded yet */ }
+    }
+    if (!camOk) { empty(0, "카메라 없음"); empty(W, "카메라 없음"); }
+    if (gl3d.width && gl3d.height) { ctx.fillStyle = "#0d0f12"; ctx.fillRect(2 * W, 0, W, H); cover(gl3d, 0, 0, gl3d.width, gl3d.height, 2 * W); }
+    else empty(2 * W, "3D 없음");
+    if (tc.checked) {
+      const d = new Date(), s = `${stamp(d, " ")}.${pad(d.getMilliseconds(), 3)}`;
+      ctx.font = "16px ui-monospace, monospace"; const tw = ctx.measureText(s).width;
+      ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(6, H - 28, tw + 12, 22);
+      ctx.fillStyle = "#fff"; ctx.fillText(s, 12, H - 11);
+    }
+    if (mr) { const e = Math.floor((Date.now() - t0) / 1000); btn.textContent = `■ 정지 ${pad(Math.floor(e / 60))}:${pad(e % 60)}`; }
+  }
+  function start() {
+    const types = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const type = types.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+    if (!type) { toast("이 브라우저는 녹화(MediaRecorder)를 못 씀 — 크롬/파이어폭스"); return; }
+    frame();
+    try { cv.getContext("2d").getImageData(0, 0, 1, 1); }
+    catch (e) { toast("카메라 영상을 캔버스에 못 그림(CORS) — 비전 종료 → 시작 후 다시"); return; }
+    chunks = []; t0 = Date.now(); name = `nero_aux_${stamp(new Date(t0), "_")}.webm`;
+    mr = new MediaRecorder(cv.captureStream(FPS), {mimeType: type, videoBitsPerSecond: 8e6});
+    mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    mr.onstop = () => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(chunks, {type: "video/webm"})); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      toast(`녹화 저장: ${name}`);
+    };
+    mr.start(1000);
+    timer = setInterval(frame, 1000 / FPS);
+    btn.classList.add("on");
+  }
+  function stop() {
+    clearInterval(timer); timer = null;
+    if (mr && mr.state !== "inactive") mr.stop();
+    mr = null; btn.classList.remove("on"); btn.textContent = "● 녹화";
+  }
+  btn.onclick = () => (mr ? stop() : start());
+  document.addEventListener("visibilitychange", () => { if (document.hidden && mr) toast("녹화 중: 탭이 뒤로 가면 프레임이 끊김"); });
 })();
 
 // ---- 3D view (URDF + STL, plain WebGL)
