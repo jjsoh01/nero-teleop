@@ -879,6 +879,7 @@ class SpaceMouseTeleop:
                    "g": self.gripper_toggle, "i": self.imu_set_level, "k": self.imu_fit_mount,
                    "V": self.save_camera_frame, "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
                    "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
+                   "H": lambda: self.teach_hover(pose_only=True),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True),
                    "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop}
@@ -1286,13 +1287,17 @@ class SpaceMouseTeleop:
               f"(tag {out['anchor'].tag_id}) → align {res.iters} it → {tail}  "
               f"(TCP now {moved:.1f} mm from the taught pose) {'OK' if res.ok else 'FAIL: ' + res.reason}")
 
-    def teach_hover(self, kind="pick"):
+    def teach_hover(self, kind="pick", pose_only=False):
         """h = PICK, j = PLACE: the TCP is at the grasp / place pose now (tag probably
         not visible). Lift `hover_m` along world up, read the tag there, save that
         hover pose as station <kind>_<tag id> and the grasp pose as its approach.
         The drive since the previous teach is saved as the transit path; a new
-        recording starts. Replay: <tag digit> → d → g → u."""
+        recording starts. Replay: <tag digit> → d → g → u.
+        H (pose_only, 2026-12-11): the same for an EXISTING pick/place of the tag seen at the hover, but the
+        recorded drives, mid point and recipes stay as they are (no path saved, no new recording)."""
         import stations as stn  # noqa: WPS433
+        if pose_only:
+            kind = "re-teach"
         import visual_align as va  # noqa: WPS433
         if self.camera is None:
             print(f"[teleop] {kind} teach needs the camera (--camera)")
@@ -1352,9 +1357,21 @@ class SpaceMouseTeleop:
             print(f"[teleop] WARNING: tag {tid} is only {px:.0f} px in the image (dist {np.linalg.norm(T_avg[:3, 3])*1e3:.0f} mm) — "
                   f"orientation from a tag this small is noisy; use a bigger tag (≥ {va.MIN_TAG_PX} px ≈ "
                   f"{va.MIN_TAG_PX * np.linalg.norm(T_avg[:3, 3]) / self.detector.intr.fx * 1e3 if hasattr(self.detector, 'intr') else 0:.0f} mm edge at this distance) or hover closer")
-        name = f"{kind}_{tid}"
+        if pose_only:
+            cands = [n for n in (f"pick_{tid}", f"place_{tid}") if n in stn.list_stations()]
+            if not cands:
+                self._wizard_end()
+                self._sync_target()
+                self._release_level("teach aborted")
+                print(f"[teleop] H: no pick_{tid} / place_{tid} to re-teach — teach it with h (pick) or j (place)")
+                return
+            cur = getattr(self.last_station, "name", None)
+            name = cur if cur in cands else (cands[0] if len(cands) == 1 else self._choose_station(cands))
+            kind = name.split("_")[0]
+        else:
+            name = f"{kind}_{tid}"
         other = f"{'place' if kind == 'pick' else 'pick'}_{tid}"
-        if other in stn.list_stations():
+        if not pose_only and other in stn.list_stations():
             print(f"[teleop] WARNING: tag {tid} is already used by {other} — pick and place should have different tags")
         if name in stn.list_stations():
             print(f"[teleop] {name} exists — overwriting")
@@ -1384,12 +1401,24 @@ class SpaceMouseTeleop:
                 self._wizard_end()
                 self._sync_target()
                 self._release_level("plate teach aborted")
-                self.path_rec = None
+                if not pose_only:
+                    self.path_rec = None
                 print(f"[plate] station not saved: {exc}")
                 return
             st.plate_reference = dict(self.plate_settings, center=center.tolist(), axis=axis.tolist())
         st.rail = self._rail_here(name)
         path = st.save()
+        if pose_only:
+            self.last_station = st
+            self._wizard_end()
+            self._sync_target()
+            self._release_level("station saved")
+            dp = st.T_pre_grasp_np[:3, 3] * 1e3
+            print(f"[teleop] {name} RE-TAUGHT (pose only: hover, tag snapshot{', grasp snapshot' if grasp_dets else ''}, approach "
+                  f"{np.round(dp, 1)} mm; {'rail ' + st.rail + '; ' if st.rail else ''}drives / mid / recipes kept) → {path}")
+            if kind == "pick":
+                self._last_pick = name
+            return
         self._finish_path_recording(st, p_grasp)
         self.last_station = st
         self._wizard_end()
@@ -1595,7 +1624,7 @@ class SpaceMouseTeleop:
             return None
         if reverse:
             print(f"[teleop] no recorded drive {name_from} → {st_to.name}: playing {st_to.name} → {name_from} backwards")
-        rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas)
+        rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None)
         if skipped > 0:
             print(f"[teleop] starting the route at the point nearest the arm ({skipped:.1f} s of it lies behind us)")
         if len(rec["q"]) < 2:
@@ -1988,7 +2017,7 @@ class SpaceMouseTeleop:
         dt = self.s.dt
         t0 = next_t = time.perf_counter()
         n = 0
-        print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
+        print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  H re-teach pose only  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
               "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  q quit")
         try:
             while not self.quit:

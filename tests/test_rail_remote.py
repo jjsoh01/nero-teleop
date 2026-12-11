@@ -472,6 +472,10 @@ class RailPathTest(unittest.TestCase):
             tr, _ = stn.trim_path_to_start(back, q_now)
             self.assertEqual(tr["rail0"], "SW2")                           # the reversed rail move lies behind
             self.assertEqual(tr["rail_events"], [])
+            tr, sk = stn.trim_path_to_start(back, q_now, rail_now="SW2")  # rail where that sample was taken
+            self.assertGreater(sk, 0)
+            tr, sk = stn.trim_path_to_start(back, q_now, rail_now="SW1")  # same joints, other rail spot
+            self.assertNotEqual(tr["rail0"], "SW2")
 
 
 if __name__ == "__main__":

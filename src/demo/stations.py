@@ -198,16 +198,41 @@ def load_path_any(name_from, name_to, directory=STATIONS_DIR):
     return rec, True
 
 
-def trim_path_to_start(rec, q_now, min_skip_rad=0.05):
+def rail_at_samples(rec):
+    """Rail position the drive expects at each sample if it started there (as rail_path.trim counts it);
+    None while a recorded rail move is running. None overall when the drive has no rail record."""
+    if rec.get("rail0") is None and not rec.get("rail_events"):
+        return None
+    n = len(rec["q"])
+    pos = [rec.get("rail0")] * n
+    for e in sorted(rec.get("rail_events") or [], key=lambda e: e["i_s"]):
+        i_s, i_d = max(int(e["i_s"]), 0), int(e["i_d"])
+        for i in range(i_s, n):
+            pos[i] = e["to"]
+        for i in range(i_s, min(i_d + 1, n)):
+            pos[i] = None                                        # mid-move: no start point here
+    return pos
+
+
+def trim_path_to_start(rec, q_now, min_skip_rad=0.05, rail_now=None):
     """Start a recorded drive at the sample closest to where the arm IS. After w at the mid point the
     arm stands in the middle of pick → place; replaying the whole (reversed) route would first drive
     back to the place hover. Returns (rec, skipped_s): untouched when the nearest sample is the first
-    one or the start is already within min_skip_rad."""
+    one or the start is already within min_skip_rad.
+    rail_now: only samples taken with the rail where it is now count (2026-12-11: the arm at pick_34 on
+    SW1 looked like the place_27 end on SW4 in joints, and the replay skipped the whole route)."""
     q = np.asarray(rec["q"], float)
     q_now = np.asarray(q_now, float)
     if len(q) < 3 or float(np.abs(q[0] - q_now).max()) < min_skip_rad:
         return rec, 0.0
-    k = int(np.argmin(np.abs(q - q_now).max(axis=1)))
+    err = np.abs(q - q_now).max(axis=1)
+    pos = rail_at_samples(rec) if rail_now is not None else None
+    if pos is not None:
+        ok = np.array([p == rail_now for p in pos])
+        if not ok.any():
+            return rec, 0.0                                      # rail elsewhere: play it all (rail first)
+        err = np.where(ok, err, np.inf)
+    k = int(np.argmin(err))
     if k == 0:
         return rec, 0.0
     out = dict(rec)

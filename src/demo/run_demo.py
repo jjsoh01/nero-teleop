@@ -199,7 +199,7 @@ class Demo:
         if rec is not None:
             if reverse:
                 self.log(f"[demo] no recorded drive {self._at_station} → {st.name}: playing the reverse of {st.name} → {self._at_station}")
-            rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas)
+            rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None)
             if skipped > 0:
                 self.log(f"[demo] starting the route at the point nearest the arm ({skipped:.1f} s skipped)")
             self._set_leveling(False)
