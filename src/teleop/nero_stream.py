@@ -329,9 +329,11 @@ class NeroStreamer:
                 time.sleep(dt_sleep)
         return True
 
-    def move_line(self, p1, R1, v=0.05, w=0.3, abort=None):
+    def move_line(self, p1, R1, v=0.05, w=0.3, abort=None, a=None, alpha=None):
         """Straight TCP line from the current target to (p1, R1).
-        v [m/s], w [rad/s] are peak speeds (min-jerk profile). Returns True if
+        v [m/s], w [rad/s] are peak speeds (min-jerk profile). a [m/s^2] / alpha [rad/s^2]
+        (optional) cap the peak acceleration too: without them the duration shrinks with the
+        distance, so a 1 mm move takes ~0.05 s (2.6 m/s^2) — a jolt. Returns True if
         every waypoint was accepted."""
         p0, R0 = self.p.copy(), self.R.copy()
         p1 = np.asarray(p1, float)
@@ -342,6 +344,11 @@ class NeroStreamer:
             return True
         # min-jerk peak velocity = 1.875 * mean
         T = max(1.875 * dist / max(v, 1e-6), 1.875 * ang / max(w, 1e-6), 2 * self.dt)
+        # min-jerk peak acceleration = 5.7735 * distance / T^2
+        if a:
+            T = max(T, math.sqrt(5.7735 * dist / a))
+        if alpha:
+            T = max(T, math.sqrt(5.7735 * ang / alpha))
 
         def fn(s):
             k = min_jerk(s)
@@ -352,14 +359,14 @@ class NeroStreamer:
             self.log(f"[stream] move_line stopped: {self.last_reject}")
         return ok
 
-    def move_tool(self, dp_tool=(0, 0, 0), drot_tool=(0, 0, 0), v=0.05, w=0.3, abort=None):
+    def move_tool(self, dp_tool=(0, 0, 0), drot_tool=(0, 0, 0), v=0.05, w=0.3, abort=None, a=None, alpha=None):
         """Relative move expressed in the TOOL frame: translate by dp_tool and
         rotate by rotation vector drot_tool (both in the current tool axes)."""
         dp_tool = np.asarray(dp_tool, float)
         drot_tool = np.asarray(drot_tool, float)
         p1 = self.p + self.R @ dp_tool
         R1 = self.R @ exp_rot(drot_tool)
-        return self.move_line(p1, R1, v, w, abort)
+        return self.move_line(p1, R1, v, w, abort, a=a, alpha=alpha)
 
     def goto_joints(self, q1, qdot=0.5, abort=None):
         """Joint-space move (min-jerk) from the current command to q1."""
@@ -433,6 +440,29 @@ class NeroStreamer:
                 pass
             time.sleep(self.dt)
         return float(np.abs(self.q_meas - self.q_cmd).max())
+
+    def settle(self, min_s=0.2, max_s=1.5, still_rad=4e-4, still_s=0.15):
+        """Keep streaming the current target until the MEASURED joints stop moving: no joint
+        changed more than still_rad over the last still_s (at least min_s, at most max_s).
+        Judged on the motion, not on |q_meas - q_cmd| (a steady gravity offset never vanishes).
+        Returns (seconds waited, settled?)."""
+        t0 = time.perf_counter()
+        hist = []                                    # (t, q_meas)
+        while True:
+            self.send()
+            self.update_measurement()
+            now = time.perf_counter()
+            hist.append((now, np.asarray(self.q_meas, float).copy()))
+            while hist and now - hist[0][0] > still_s:
+                hist.pop(0)
+            el = now - t0
+            if el >= min_s and el >= still_s and len(hist) > 1:
+                qs = np.array([q for _, q in hist])
+                if float((qs.max(axis=0) - qs.min(axis=0)).max()) < still_rad:
+                    return el, True
+            if el >= max_s:
+                return el, False
+            time.sleep(self.dt)
 
     def ramp_down(self, n=20):
         for _ in range(n):

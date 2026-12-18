@@ -319,6 +319,26 @@ def test_align_6dof_tilt():
     assert out[False][2] > 1.5, out                # the rollback really is the old yaw-only alignment
 
 
+def test_align_smooth_steps():
+    """Alignment steps are acceleration-capped (a 1 mm step is not a 0.05 s jolt) and the next look
+    waits until the measured joints stop (settle), 2026-12-18; --align-jerky = the old timing."""
+    robot = FakeRobot(q_at(P0), lag=0.05, joint_offset=OFFSET)
+    s = NeroStreamer(robot, scfg(), model=MODEL)
+    s.hold(0.3)
+    dt = {}
+    for capped in (False, True):
+        kw = dict(a=va.ALIGN_A_LIN, alpha=va.ALIGN_A_ANG) if capped else {}
+        p_before = s.p.copy()
+        t0 = time.perf_counter()
+        assert s.move_tool([0.001, 0, 0], [0, 0, 0], v=0.04, w=0.3, **kw), s.last_reject
+        dt[capped] = time.perf_counter() - t0
+        assert abs(np.linalg.norm(s.p - p_before) - 0.001) < 1e-6
+    t_s, still = s.settle(min_s=0.2, max_s=1.5)
+    print(f"SMOOTH 1 mm step {dt[False]*1e3:.0f} ms → {dt[True]*1e3:.0f} ms capped; settled in {t_s:.2f} s ({still})")
+    assert dt[False] < 0.1 and dt[True] > 0.3, dt     # sqrt(5.77 * 1 mm / 0.05 m/s^2) = 0.34 s
+    assert still and t_s < 1.0, (t_s, still)
+
+
 def test_align_and_grid(tmpdir):
     c = scfg()
     T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
@@ -367,5 +387,6 @@ if __name__ == "__main__":
         test_i_then_k_then_lock(tmp)
         test_level_checkpoint(tmp)
         test_align_6dof_tilt()
+        test_align_smooth_steps()
         test_align_and_grid(tmp)
     print("all nero checks passed")

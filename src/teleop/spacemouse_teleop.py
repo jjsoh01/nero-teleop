@@ -2207,6 +2207,9 @@ def _parse():
                     help="h: lift this much (world up) from the grasp pose to read the tag and save the station")
     ap.add_argument("--align-yaw-only", action="store_true",
                     help="ROLLBACK: LOCK stations align translation + yaw only (before 2026-12-18); default = all 6 axes")
+    ap.add_argument("--align-jerky", action="store_true",
+                    help="ROLLBACK: tag-alignment steps timed by speed only + fixed 0.35 s settle (before 2026-12-18); "
+                         "default = acceleration-capped steps, look when the joints have stopped")
     ap.add_argument("--tag-size", type=float, default=None, help="AprilTag edge [m] (default: setup file)")
     ap.add_argument("--tag-black", default=None, metavar="ID:MM,...",
                     help="per-tag size, edge of the BLACK square in mm, e.g. 12:24.2,13:30")
@@ -2268,6 +2271,7 @@ def main():
     a = _parse()
     import visual_align as va  # noqa: WPS433
     va.FULL_6DOF = not a.align_yaw_only
+    va.SMOOTH = not a.align_jerky
     plate_detector = None
     remote = a.vision_listen is not None
     if remote and not a.camera:
@@ -2297,7 +2301,8 @@ def main():
             os.remove(latest)
         os.symlink(os.path.basename(logpath), latest)
         print(f"[teleop] log → {logpath}  (argv: {' '.join(sys.argv[1:])})")
-        print(f"[teleop] station tag alignment: {'translation + yaw only (--align-yaw-only)' if a.align_yaw_only else 'all 6 axes (roll/pitch too)'}")
+        print(f"[teleop] station tag alignment: {'translation + yaw only (--align-yaw-only)' if a.align_yaw_only else 'all 6 axes (roll/pitch too)'}, "
+              f"{'speed-timed steps + fixed settle (--align-jerky)' if a.align_jerky else 'smooth steps, look when still'}")
     except Exception as e:  # noqa: BLE001
         print(f"[teleop] file log disabled: {e}")
     setup = Setup(a.setup, arm=a.arm)

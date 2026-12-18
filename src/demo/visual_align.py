@@ -24,6 +24,11 @@ FULL_6DOF (default True, 2026-12-18): LOCK stations are aligned in all 6 axes to
 roll/pitch included — because the arm's joint encoders drift over days and a yaw-only
 alignment left 1-2.5 deg of tilt at the grasp. Rollback: --align-yaw-only (teleop and
 run_demo) sets FULL_6DOF = False = the old yaw-only behaviour.
+
+SMOOTH (default True, 2026-12-18): each correction step is acceleration-capped (ALIGN_A_LIN /
+ALIGN_A_ANG) — before, the step's duration shrank with its size, so the last 0.5-1 mm steps
+were 0.02-0.05 s jolts (2.6-5 m/s^2) — and the next look waits until the measured joints have
+stopped moving (streamer.settle) instead of a fixed 0.35 s. Rollback: --align-jerky.
 """
 from __future__ import annotations
 
@@ -287,6 +292,11 @@ def return_and_align(streamer, detect, station, T_tool_cam, back_m=0.05, up_m=0.
 FULL_6DOF = True           # False = old behaviour: LOCK stations align yaw only (--align-yaw-only)
 TOL_DEG_6DOF = 0.5         # full-rotation tolerance (roll/pitch of a small tag is noisier than its yaw)
 
+SMOOTH = True              # False = old behaviour: min-jerk step timed by v/w only + fixed settle (--align-jerky)
+ALIGN_A_LIN = 0.05         # m/s^2 peak, per correction step (1 mm → 0.34 s, 10 mm → 1.1 s; the puck allows 0.8)
+ALIGN_A_ANG = 0.5          # rad/s^2 peak (0.5 deg → 0.32 s, 2 deg → 0.64 s)
+SETTLE_MAX_S = 1.5         # look anyway after this long if the joints still creep
+
 MAX_STEP_M = 0.12          # a single camera correction larger than this is not a real pose error
 MAX_SCALE_MISMATCH = 0.35  # |taught tag distance / seen tag distance - 1| above this → tag size / station mismatch
 
@@ -367,10 +377,18 @@ def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=N
             n_rv = float(np.linalg.norm(rv_step))
             if n_rv > room:
                 rv_step = rv_step * (room / n_rv) if n_rv > 1e-9 else rv_step
-        ok = streamer.move_tool(g * dp, rv_step, v=v, w=w)
+        if SMOOTH:
+            ok = streamer.move_tool(g * dp, rv_step, v=v, w=w, a=ALIGN_A_LIN, alpha=ALIGN_A_ANG)
+        else:
+            ok = streamer.move_tool(g * dp, rv_step, v=v, w=w)
         if not ok:
             return AlignResult(False, it, e_mm, e_deg, hist, reason=f"move rejected: {streamer.last_reject}")
-        streamer.hold(settle_s)
+        if SMOOTH and hasattr(streamer, "settle"):
+            t_s, still = streamer.settle(min_s=min(settle_s, 0.2), max_s=SETTLE_MAX_S)
+            if not still:
+                log(f"[align]   joints still moving after {t_s:.1f} s — looking anyway")
+        else:
+            streamer.hold(settle_s)
     T_now = average_detection(detect, anchor.tag_id) if anchor is not None else None
     if T_now is None:
         return AlignResult(False, max_iters, float("nan"), float("nan"), hist, reason="tag lost")

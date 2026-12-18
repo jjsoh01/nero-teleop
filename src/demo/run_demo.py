@@ -450,8 +450,11 @@ def main():
     ap.add_argument("--tcp-rpy", type=float, nargs=3, default=None)
     ap.add_argument("--align-yaw-only", action="store_true",
                     help="ROLLBACK: LOCK stations align translation + yaw only (before 2026-12-18); default = all 6 axes")
+    ap.add_argument("--align-jerky", action="store_true",
+                    help="ROLLBACK: tag-alignment steps timed by speed only + fixed settle (before 2026-12-18)")
     a = ap.parse_args()
     va.FULL_6DOF = not a.align_yaw_only
+    va.SMOOTH = not a.align_jerky
     plate_detector = None
     if a.vision_listen and (not a.camera or a.dry_run):
         ap.error("--vision-listen requires a real --camera (no --dry-run)")
