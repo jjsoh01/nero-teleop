@@ -27,7 +27,8 @@ run_demo) sets FULL_6DOF = False = the old yaw-only behaviour.
 
 SMOOTH (default True, 2026-12-18): each correction step is acceleration-capped (ALIGN_A_LIN /
 ALIGN_A_ANG) — before, the step's duration shrank with its size, so the last 0.5-1 mm steps
-were 0.02-0.05 s jolts (2.6-5 m/s^2) — and the next look waits until the measured joints have
+were 0.02-0.05 s jolts (2.6-5 m/s^2); d's guided 5 mm steps (its short last step too) and the blind
+d / u move (apply_relative) get the same cap — and the next alignment look waits until the measured joints have
 stopped moving (streamer.settle) instead of a fixed 0.35 s. Rollback: --align-jerky.
 """
 from __future__ import annotations
@@ -297,6 +298,11 @@ ALIGN_A_LIN = 0.05         # m/s^2 peak, per correction step (1 mm → 0.34 s, 1
 ALIGN_A_ANG = 0.5          # rad/s^2 peak (0.5 deg → 0.32 s, 2 deg → 0.64 s)
 SETTLE_MAX_S = 1.5         # look anyway after this long if the joints still creep
 
+def _acc_kw():
+    """move_tool kwargs for the acceleration cap (alignment steps, d's guided steps, blind d / u)."""
+    return dict(a=ALIGN_A_LIN, alpha=ALIGN_A_ANG) if SMOOTH else {}
+
+
 MAX_STEP_M = 0.12          # a single camera correction larger than this is not a real pose error
 MAX_SCALE_MISMATCH = 0.35  # |taught tag distance / seen tag distance - 1| above this → tag size / station mismatch
 
@@ -377,10 +383,7 @@ def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=N
             n_rv = float(np.linalg.norm(rv_step))
             if n_rv > room:
                 rv_step = rv_step * (room / n_rv) if n_rv > 1e-9 else rv_step
-        if SMOOTH:
-            ok = streamer.move_tool(g * dp, rv_step, v=v, w=w, a=ALIGN_A_LIN, alpha=ALIGN_A_ANG)
-        else:
-            ok = streamer.move_tool(g * dp, rv_step, v=v, w=w)
+        ok = streamer.move_tool(g * dp, rv_step, v=v, w=w, **_acc_kw())
         if not ok:
             return AlignResult(False, it, e_mm, e_deg, hist, reason=f"move rejected: {streamer.last_reject}")
         if SMOOTH and hasattr(streamer, "settle"):
@@ -450,7 +453,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
             rn = float(np.linalg.norm(rot))
             if rn > math.radians(0.5):
                 rot *= math.radians(0.5) / rn
-        if not streamer.move_tool(move, rot, v=v, w=w):
+        if not streamer.move_tool(move, rot, v=v, w=w, **_acc_kw()):
             return dict(ok=False, steps=steps, blind_mm=blind * 1e3, final_mm=float("nan"), final_deg=float("nan"),
                         reason=f"move rejected: {streamer.last_reject}")
         streamer.hold(0.15)
@@ -470,7 +473,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
 def apply_relative(streamer, T_rel_tool, v=0.03, w=0.2, gain=1.0):
     """Move the TCP by a stored relative transform (station tool frame)."""
     dp, rv = split(np.asarray(T_rel_tool, float))
-    return streamer.move_tool(gain * dp, gain * rv, v=v, w=w)
+    return streamer.move_tool(gain * dp, gain * rv, v=v, w=w, **_acc_kw())
 
 
 __all__ = ["tcp_correction", "align", "apply_relative", "AlignResult", "exp_rot",
