@@ -236,9 +236,13 @@ def trim_path_to_start(rec, q_now, min_skip_rad=0.05, rail_now=None, fk=None, br
         err = np.where(ok, err, np.inf)
     k = int(np.argmin(err))
     if fk is not None and float(err[k]) > branch_rad:
+        # only when the TOOL really is on the route (within 30 mm): then it is the same spot held with another
+        # elbow; an arm that is simply elsewhere keeps the joint-nearest sample (2026-12-18: TCP-nearest picked a
+        # sample 110 deg away in joints after the rail had been moved by hand → a joint swing)
         p_now = fk(q_now)[1]
         d = np.array([np.linalg.norm(fk(qi)[1] - p_now) if np.isfinite(e) else np.inf for qi, e in zip(q, err)])
-        k = int(np.argmin(d))
+        if float(d.min()) < 0.03:
+            k = int(np.argmin(d))
     if k == 0:
         return rec, 0.0
     out = dict(rec)

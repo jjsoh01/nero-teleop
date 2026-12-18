@@ -214,10 +214,12 @@ def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smo
 # smoothing already turned sideways before the part was out (pick_30 → place_2: 5 mm off at 27 mm).
 # Near the ends the recorded path is replayed AS DRIVEN (no smoothing) under a TCP speed cap.
 
-def retime_cartesian(q, fk, v_max=0.015, a_max=0.05, dt=0.01, rot_m_per_rad=0.03):
-    """The recorded joint path q (pauses dropped) on a trapezoidal profile along its TCP arc length:
-    TCP speed <= v_max [m/s], accel <= a_max. Pure wrist turns count rot_m_per_rad metres per rad of
-    joint travel so they are paced too. → (t, q_t)."""
+def retime_cartesian(q, fk, v_max=0.015, a_max=0.05, dt=0.01, rot_m_per_rad=0.2, smooth_deg=1.0):
+    """The recorded joint path q (pauses dropped) on a trapezoidal profile along its length:
+    TCP speed <= v_max [m/s] AND every joint <= v_max / rot_m_per_rad [rad/s] (0.075 rad/s = 4.3 deg/s:
+    a wrist turn while the TCP hardly moves is paced too — 2026-12-18 it ran at 22 deg/s and the wrist
+    shook), accel <= a_max. The 20 Hz samples are resampled and lightly low-passed (smooth_deg of joint
+    chord, ends pinned) so the hand's sample-to-sample corners do not jerk the wrist. → (t, q_t)."""
     q = np.asarray(q, float)
     keep = [0]
     for i in range(1, len(q)):
@@ -226,8 +228,15 @@ def retime_cartesian(q, fk, v_max=0.015, a_max=0.05, dt=0.01, rot_m_per_rad=0.03
     qk = q[keep]
     if len(qk) < 2:
         return np.array([0.0, dt]), np.vstack([q[0], q[-1]])
+    step = math.radians(0.1)
+    qu, _ = _resample_uniform(qk, step)
+    if len(qu) >= 5 and smooth_deg > 0:
+        qu = _gauss_smooth(qu, math.radians(smooth_deg) / step)
+        qu[0], qu[-1] = qk[0], qk[-1]
+    qk = qu
     p = np.array([fk(x)[1] for x in qk])
-    ds = np.linalg.norm(np.diff(p, axis=0), axis=1) + rot_m_per_rad * np.abs(np.diff(qk, axis=0)).max(axis=1)
+    ds = np.maximum(np.linalg.norm(np.diff(p, axis=0), axis=1), rot_m_per_rad * np.abs(np.diff(qk, axis=0)).max(axis=1))
+    ds = np.maximum(ds, 1e-9)
     s = np.concatenate([[0.0], np.cumsum(ds)])
     t, s_t = _trapezoid(float(s[-1]), v_max, a_max, dt)
     q_t = np.column_stack([np.interp(s_t, s, qk[:, j]) for j in range(qk.shape[1])])
@@ -325,7 +334,7 @@ def other_elbow(streamer, q0, max_deg=5.0, near_m=0.03, near_deg=10.0):
             and math.degrees(float(np.linalg.norm(_log_rot(np.asarray(streamer.R) @ R0.T)))) < near_deg)
 
 
-def pose_warp(fk, q, streamer, zone_m, fit_start, q_goal, max_mm=30.0, max_deg=5.0, log=print, tag="[path]"):
+def pose_warp(fk, q, streamer, zone_m, fit_start, q_goal, max_mm=30.0, max_deg=10.0, log=print, tag="[path]"):
     """Tool-path version of fit_ends: shift the recorded TCP poses near the start onto the arm's TCP and
     near the end onto the station's pose (fk(q_goal)), faded over zone_m. → warp(p, R) or None."""
     R0, P0 = fk(q[0])
@@ -370,7 +379,7 @@ def follow_raw(streamer, t, q, rot_corr=None, log=print, tag="[path]", max_deg=5
 
 def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, a_slow=0.05,
                           slow_start=True, slow_end=True, rot_corr=None, log=print, tag="[path]",
-                          q_start=None, q_goal=None, fit_max_deg=5.0):
+                          q_start=None, q_goal=None, fit_max_deg=5.0, swing_max_deg=60.0):
     """Replay one arm-only stretch of a recorded drive: the first / last zone_m (TCP distance from the
     stretch's start / end) as driven at <= v_slow, the middle smoothed (smooth_path(**smooth_kw)).
     q_start / q_goal (given only for the drive's first / last stretch, None = no fitting): fit those ends
@@ -391,11 +400,16 @@ def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, 
         log(f"{tag}   the arm's elbow is {d0:.0f} deg (joint) off the recording — following your recorded TOOL path "
             "with the elbow as it is (no joint swing)")
         warp = pose_warp(fk, q, streamer, zone_m if zone_m > 0 else 0.05, slow_start and q_start is not None,
-                         q_goal if slow_end else None, max_deg=fit_max_deg, log=log, tag=tag)
+                         q_goal if slow_end else None, log=log, tag=tag)
         if warp is False:
             log(f"{tag}   NOT replaying: the tool is not where the drive starts — go to the station first (digit key / b)")
             return False
     else:
+        far = math.degrees(float(np.abs(np.asarray(streamer.q_cmd, float) - q[0]).max()))
+        if slow_start and far > swing_max_deg:
+            log(f"{tag}   NOT replaying: the arm is {far:.0f} deg (joint) from where this drive starts — a joint move "
+                "there would swing the arm; drive it near the station first (puck / b / digit key)")
+            return False
         if slow_end and q_goal is not None and zone_m > 0 and hasattr(streamer, "ik_near"):
             # the station's pose solved from the drive's own end: only the drift is left, whatever elbow H used
             R_g, p_g = fk(q_goal)
@@ -422,7 +436,7 @@ def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, 
             continue
         if kind == "slow":
             t_s, q_s = retime_cartesian(q[i:j + 1], fk, v_max=v_slow, a_max=a_slow, dt=streamer.dt)
-            log(f"{tag}   {'leaving' if i == 0 else 'entering'} slowly: {zone_m*1e3:.0f} mm as driven, "
+            log(f"{tag}   {'leaving' if (i == 0 and slow_start) else 'entering'} slowly: {zone_m*1e3:.0f} mm as driven, "
                 f"<= {v_slow*1e3:.0f} mm/s ({t_s[-1]:.1f} s)")
             ok = run(q_s, t_s, 1.0, in_rack=True)
         else:

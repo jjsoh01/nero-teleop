@@ -391,7 +391,7 @@ def test_replay_slow_ends():
     side_old = float(np.abs(Pr[np.abs(Pr[:, 0] - p0[0]) < 0.039][:, 1] - p0[1]).max())
     print(f"SLOWEND first {a} samples as driven: max {v.max()*1e3:.1f} mm/s, sideways while pulling out "
           f"{side*1e3:.2f} mm (smoothed throughout: {side_old*1e3:.1f} mm)")
-    assert v.max() < 0.0155 and side < 0.5e-3, (v.max(), side)
+    assert v.max() < 0.0155 and side < 2e-3, (v.max(), side)    # light low-pass rounds the 90 deg corner by ~1 mm
     assert psm.follow_with_slow_ends(s, t, q, dict(tol_m=0.015, qdot_max=0.25, qddot_max=0.5), log=lambda *m: None)
     assert np.linalg.norm(s.p - pts[-1]) < 1e-3
     # encoder drift: the station was re-taught 2 deg away (H) → the drive's end lands on it, its far part is untouched
