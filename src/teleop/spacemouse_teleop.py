@@ -395,6 +395,7 @@ class SpaceMouseTeleop:
         self._cycle_stop = False                  # panel: stop after the current pair (link thread)
         self._cycle_tag = None                    # "1/2 pick pick_30" while a cycle runs (status / panel)
         self.cycle_release_mm = 10.0              # cycle release: jaws this much wider than the grip
+        self.cycle_grip_mm = 20.0                 # cycle pick: close at most this much (nothing held = go on)
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
@@ -1897,7 +1898,8 @@ class SpaceMouseTeleop:
         """At st's hover and on its tag (the cycle does not go down on a failed alignment). → (ok, text)."""
         import visual_align as va  # noqa: WPS433
         if self.last_station is None or self.last_station.name != st:
-            return False, f"not at {st} (at {getattr(self.last_station, 'name', None)})"
+            return False, (f"the move to {st} did not happen (still at {getattr(self.last_station, 'name', None)}) — "
+                           f"the reason is in the line above")
         if self.camera is None:
             return True, "no camera"
         sc = va.station_correction(self.last_station, self.detect_tags(), self.T_tool_cam)
@@ -1928,7 +1930,7 @@ class SpaceMouseTeleop:
             print(f"[cycle] {tag} {name}: " + ("grip" if pick else f"release (+{self.cycle_release_mm:.0f} mm)"))
             n_fail = getattr(self.gripper, "n_fail", 0)
             if pick:
-                self.gripper.set(False)
+                self.gripper.grip_by(self.cycle_grip_mm)     # at most 20 mm; runs without parts too
             else:
                 self.gripper.jog(self.cycle_release_mm)
             if not self._gripper_wait():
@@ -1936,9 +1938,7 @@ class SpaceMouseTeleop:
             if getattr(self.gripper, "n_fail", 0) != n_fail:
                 return False, f"the gripper command failed at {name} (see [gripper]) — not lifting"
             if pick and not getattr(self.gripper, "grasped", True):
-                print(f"[cycle] {tag} {name}: nothing held — lifting back out")
-                self.lift()
-                return False, f"nothing gripped at {name}"
+                print(f"[cycle] {tag} {name}: nothing held — going on (empty runs allowed)")
         print(f"[cycle] {tag} {name}: u")
         if not self.lift() or self.s.estop.is_set():
             return False, f"lift out of {name} failed"
@@ -2450,6 +2450,8 @@ def _parse():
     ap.add_argument("--cycle-repeat", type=int, default=1, help="how many times C runs the whole cycle")
     ap.add_argument("--cycle-release-mm", type=float, default=10.0,
                     help="cycle: release by opening the jaws only this much wider than the grip (needs the mm calibration)")
+    ap.add_argument("--cycle-grip-mm", type=float, default=20.0,
+                    help="cycle pick: close the jaws at most this much (stops on a part; nothing held = go on)")
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
@@ -2709,6 +2711,7 @@ def main():
         tele.replay_fit = not a.replay_no_fit
         tele.transit_level = not a.no_transit_level
         tele.cycle_release_mm = float(a.cycle_release_mm)
+        tele.cycle_grip_mm = float(a.cycle_grip_mm)
         for item in filter(None, (x.strip() for x in a.lift_up.split(","))):
             try:
                 n, mm = item.split(":")

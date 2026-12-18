@@ -115,6 +115,12 @@ class XL430TeleopGripper:
         self.is_open = False
         self._replace_pending(("grip", (object_mm, force_pct)))
 
+    def grip_by(self, max_mm):
+        """Close at most max_mm from the present gap with the g output limit (stops on an object; an empty
+        gripper just ends max_mm narrower). Cycle pick, 2026-12-18: runs without parts too."""
+        self.is_open = False
+        self._replace_pending(("grip_by", (float(max_mm),)))
+
     def close_driver(self):
         self._stop.set()
         self._q.put(("quit", ()))
@@ -175,6 +181,20 @@ class XL430TeleopGripper:
                 g.wait_until_settled(timeout_s=8.0)       # a low output closes slower
                 self.grasped = g.is_grasped()
             self.log(f"[gripper] {'GRASPED' if self.grasped else 'closed (nothing held)'}")
+        elif cmd == "grip_by":
+            if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
+                raise RuntimeError("grip_by needs the mm calibration (setcal --open-mm)")
+            f = self.close_pwm_pct
+            gap0 = g.get_gap_mm()
+            g._grip_load_threshold = min(g.cfg.grasp_load_pct, round(f * 0.6, 1))
+            g._holding = False
+            g.set_output_limit(g.cfg.move_pwm_pct)
+            g.set_gap_mm(max(g.cfg.gap_closed_mm, gap0 - args[0]))
+            g.set_output_limit(f)                         # squeeze capped like g
+            g.wait_until_settled(timeout_s=6.0)
+            self.grasped = g.is_grasped()
+            self.log(f"[gripper] closed by up to {args[0]:.0f} mm from {gap0:.1f}: gap {g.get_gap_mm():.1f} mm, "
+                     + ("GRASPED" if self.grasped else "nothing held"))
         elif cmd == "jog":
             if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
                 self.log("[gripper] jog needs the mm calibration: python src/xl430_gripper.py setcal --open-mm <measured>")

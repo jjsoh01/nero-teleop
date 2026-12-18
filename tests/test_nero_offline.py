@@ -504,6 +504,8 @@ def test_cycle(tmpdir):
             self.is_open, self.grasped = bool(o), not o
         def jog(self, mm):
             calls.append(f"jog {mm:+.0f}")
+        def grip_by(self, mm):
+            calls.append(f"grip {mm:.0f}")
     tele.gripper = G()
     tele.s.hold = lambda *a, **k: None
     def go(name):
@@ -519,13 +521,13 @@ def test_cycle(tmpdir):
         pairs = tele.parse_cycle("30>2, pick_25>place_1")
         assert pairs == [("pick_30", "place_2"), ("pick_25", "place_1")], pairs
         assert tele.run_cycle(pairs, 1)
-        want = ["go pick_30", "d", "grip", "u", "go place_2", "d", "jog +10", "u",
-                "go pick_25", "d", "grip", "u", "go place_1", "d", "jog +10", "u"]
+        want = ["go pick_30", "d", "grip 20", "u", "go place_2", "d", "jog +10", "u",
+                "go pick_25", "d", "grip 20", "u", "go place_1", "d", "jog +10", "u"]
         assert calls == want, calls
         calls.clear()
         tele.descend = lambda: calls.append("d") or tele.last_station.name != "place_2"
         assert not tele.run_cycle(pairs, 1)
-        assert calls == ["go pick_30", "d", "grip", "u", "go place_2", "d"], calls
+        assert calls == ["go pick_30", "d", "grip 20", "u", "go place_2", "d"], calls
         try:
             tele.parse_cycle("30>99")
             raise AssertionError("unknown station accepted")
