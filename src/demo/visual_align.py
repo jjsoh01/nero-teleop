@@ -19,6 +19,11 @@ Per iteration:
 until the remaining translation < tol_mm and rotation < tol_deg.
 With yaw_only=True (roll/pitch locked and leveled by the IMU) only the
 rotation about world-up is taken from the tag.
+
+FULL_6DOF (default True, 2026-12-18): LOCK stations are aligned in all 6 axes too —
+roll/pitch included — because the arm's joint encoders drift over days and a yaw-only
+alignment left 1-2.5 deg of tilt at the grasp. Rollback: --align-yaw-only (teleop and
+run_demo) sets FULL_6DOF = False = the old yaw-only behaviour.
 """
 from __future__ import annotations
 
@@ -279,11 +284,14 @@ def return_and_align(streamer, detect, station, T_tool_cam, back_m=0.05, up_m=0.
     return out
 
 
+FULL_6DOF = True           # False = old behaviour: LOCK stations align yaw only (--align-yaw-only)
+TOL_DEG_6DOF = 0.5         # full-rotation tolerance (roll/pitch of a small tag is noisier than its yaw)
+
 MAX_STEP_M = 0.12          # a single camera correction larger than this is not a real pose error
 MAX_SCALE_MISMATCH = 0.35  # |taught tag distance / seen tag distance - 1| above this → tag size / station mismatch
 
 
-def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=0.3,
+def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=None,
           max_iters=8, yaw_only=None, v=0.04, w=0.3, settle_s=0.35, log=print,
           on_iter=None, max_step_m=MAX_STEP_M, rot_max_deg=None):
     """Drive `streamer` until a taught tag of `station` is seen as taught
@@ -294,7 +302,9 @@ def align(streamer, detect, station, T_tool_cam, gain=0.7, tol_mm=1.0, tol_deg=0
     if station.anchor is None and not getattr(station, "anchors", None):
         return AlignResult(False, 0, float("nan"), float("nan"), reason="station has no anchor")
     if yaw_only is None:
-        yaw_only = station.locked
+        yaw_only = bool(station.locked) and not FULL_6DOF
+    if tol_deg is None:
+        tol_deg = 0.3 if yaw_only else TOL_DEG_6DOF
     hist = []
     anchor = None
     R_start = streamer.R.copy()
@@ -379,7 +389,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
     with `gain`. The ATTITUDE is left alone during the steps (rotate=False: the aligned,
     IMU-held attitude is what the rack was taught with; per-frame tag rotation is noisy);
     the final alignment onto the grasp snapshot may turn at most final_rot_max_deg (yaw
-    only for LOCK stations). Returns dict(ok, steps, blind_mm, final_mm, final_deg, reason)."""
+    only for LOCK stations when FULL_6DOF is off). Returns dict(ok, steps, blind_mm, final_mm, final_deg, reason)."""
     gv = station.grasp_view
     T_rel = station.T_pre_grasp_np if getattr(station, "T_pre_grasp", None) is not None else None
     if gv is None or T_rel is None:
@@ -432,7 +442,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
     # the attitude is deliberately held (IMU level / taught hold) and may only turn final_rot_max_deg: a
     # residual rotation inside that cap is not a failure — position is what the insertion needs
     res = align(streamer, detect, gv, T_tool_cam, gain=0.7, tol_mm=tol_mm, tol_deg=max(tol_deg, final_rot_max_deg),
-                max_iters=6, v=v, w=w, settle_s=0.3, log=log, max_step_m=0.03, yaw_only=bool(getattr(gv, "locked", True)),
+                max_iters=6, v=v, w=w, settle_s=0.3, log=log, max_step_m=0.03, yaw_only=bool(getattr(gv, "locked", True)) and not FULL_6DOF,
                 rot_max_deg=final_rot_max_deg)
     turned = math.degrees(float(np.linalg.norm(log_rot(streamer.R @ R_before.T))))
     return dict(ok=res.ok, steps=steps, blind_mm=blind * 1e3, final_mm=res.final_mm, final_deg=res.final_deg,

@@ -39,6 +39,7 @@ bash tools/start.sh --imu-loop                     # 연속 실시간 레벨링 
 - 재시작 직후 스테이션 이동: `last_station` 없으면 `_guess_last_station`(팔이 녹화 경로에서 0.25 rad 이내면 그 경로 출발점으로 간주, 2026-12-08 — 재시작 후 플레이스가 경로 무시하고 직행하던 문제).
 - 플레이스 결합 상대 픽(2026-12-10): 숫자 키로 픽 스테이션에 가면 `_last_pick` 설정(재시작 뒤 `h` 없이 j·w 해도 그 픽과 결합). `_last_pick` 없으면 `_compose_via_mid`는 가장 최근 `path_pick_*_to_mid`(mtime) — 예전엔 이름순 마지막(pick_31)이라 엉뚱한 픽과 결합.
 - 위치만 다시 잡기 `H`(2026-12-11, 사용자 요청: 저장 위치가 자꾸 틀어짐): `teach_hover(pose_only=True)` — 보이는 태그의 기존 pick/place만 덮어씀(hover·태그·grasp 스냅샷·approach·rail), 경로·mid·레시피·`path_rec` 건드리지 않음. 패널 버튼 있음.
+- 스테이션 태그 정렬 6축(2026-12-18, 사용자 요청·시연 12-23 전): `visual_align.FULL_6DOF`(기본 True) — LOCK 스테이션도 roll/pitch까지 정렬(`tol_deg` 기본 0.5°, yaw-only면 0.3°), `servo_descend` 마지막 정렬도 동일. 롤백 `--align-yaw-only`(teleop·run_demo, 패널 추가 인자). 근거: 전원 켠 채 6일 뒤 pick_31·place_27 pre-pose 11~16 mm/2.7~6°, 같은 세션 안은 1~3 mm(IK 아님, 관절 엔코더 드리프트 추정; 태그는 랙·테이블 고정, 캐리지 유격 없음), yaw-only는 1~2.5° 기울기 남김. 테스트 `test_align_6dof_tilt`.
 - 경로 시작점 트림(2026-12-11): `stations.trim_path_to_start(rail_now=)` — 지금 레일 위치로 녹화된 샘플만 후보(`rail_at_samples`, 레일 이동 중 샘플 제외). 예전엔 관절만 봐서 SW1의 pick_34가 SW4의 place_27 끝과 비슷해 경로 전체를 건너뜀.
 - 한 태그에 스테이션 둘(`pick_30`·`place_30`, 2026-12-09): 숫자 키는 `_choose_station` — 현재 스테이션에서 녹화 경로 있는 쪽 > 현재 스테이션(재정렬) > 픽↔플레이스 반대 > 첫 번째 (예전엔 늘 첫 번째라 녹화 무시하고 옛 pick_30으로 직행).
 - 그리퍼 `g` 반복(2026-12-08: 초당 ~20회, 480회 큐 → 계속 여닫음): 텔레옵 0.5 s 디바운스, `xl430_adapter._replace_pending`(대기 중 open/grip은 최신 1개), 패널 버튼 Enter/Space 무시·같은 키 0.4 s.

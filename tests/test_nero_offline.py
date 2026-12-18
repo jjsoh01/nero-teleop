@@ -290,6 +290,35 @@ def test_level_checkpoint(tmpdir):
     assert tilt_cp < 0.15 and tilt_after < 0.2, (tilt_cp, tilt_after)
 
 
+def test_align_6dof_tilt():
+    """A LOCK station reached with a 2 deg tilt (joints drifted over days): the 6-axis alignment
+    (default since 2026-12-18) removes it, the --align-yaw-only rollback leaves it (old behaviour)."""
+    T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
+    out = {}
+    for full in (True, False):
+        va.FULL_6DOF = full
+        robot = FakeRobot(q_at(P0), lag=0.05, joint_offset=OFFSET)
+        s = NeroStreamer(robot, scfg(), model=MODEL)
+        s.hold(0.3)
+        cam = vd.FakeCamera(lambda: true_T(s, robot), T_TOOL_CAM, {7: true_T(s, robot) @ T_TOOL_CAM @ T_tag},
+                            noise_mm=0.3, noise_deg=0.1)
+        d = cam.detect()[7]
+        st = stn.make_station("st_tilt", s.q_cmd, s.p, s.R, True, (7, 0.02, d.T_cam_tag, d.reproj_err_px))
+        T_true = true_T(s, robot)
+        axis = np.cross(UP, s.R[:, 1])
+        axis /= np.linalg.norm(axis)
+        assert s.move_line(s.p + np.array([0.0, 0.006, -0.004]), exp_rot(axis * math.radians(2.0)) @ s.R, v=0.1), s.last_reject
+        s.hold(0.4)
+        res = va.align(s, cam.detect, st, T_TOOL_CAM, settle_s=0.3, max_iters=12, log=lambda *a: None)
+        dT = inv_T(T_true) @ true_T(s, robot)
+        out[full] = (res.ok, np.linalg.norm(dT[:3, 3]) * 1e3, math.degrees(np.linalg.norm(log_rot(dT[:3, :3]))))
+    va.FULL_6DOF = True
+    print(f"ALIGN6 2 deg tilt → 6-axis ok={out[True][0]} {out[True][1]:.2f} mm / {out[True][2]:.2f} deg;  "
+          f"yaw-only {out[False][1]:.2f} mm / {out[False][2]:.2f} deg")
+    assert out[True][0] and out[True][1] < 1.5 and out[True][2] < 0.6, out
+    assert out[False][2] > 1.5, out                # the rollback really is the old yaw-only alignment
+
+
 def test_align_and_grid(tmpdir):
     c = scfg()
     T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
@@ -337,5 +366,6 @@ if __name__ == "__main__":
         test_mount_fit_auto_up()
         test_i_then_k_then_lock(tmp)
         test_level_checkpoint(tmp)
+        test_align_6dof_tilt()
         test_align_and_grid(tmp)
     print("all nero checks passed")
