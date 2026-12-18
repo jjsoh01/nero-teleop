@@ -395,7 +395,7 @@ class SpaceMouseTeleop:
         self._cycle_stop = False                  # panel: stop after the current pair (link thread)
         self._cycle_tag = None                    # "1/2 pick pick_30" while a cycle runs (status / panel)
         self.cycle_release_mm = 10.0              # cycle release: jaws this much wider than the grip
-        self.cycle_grip_mm = 20.0                 # cycle pick: close at most this much (nothing held = go on)
+        self.cycle_grip_mm = 10.0                 # cycle pick: close at most this much (nothing held = go on)
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
@@ -1930,7 +1930,7 @@ class SpaceMouseTeleop:
             print(f"[cycle] {tag} {name}: " + ("grip" if pick else f"release (+{self.cycle_release_mm:.0f} mm)"))
             n_fail = getattr(self.gripper, "n_fail", 0)
             if pick:
-                self.gripper.grip_by(self.cycle_grip_mm)     # at most 20 mm; runs without parts too
+                self.gripper.grip_by(self.cycle_grip_mm)     # at most 10 mm; runs without parts too
             else:
                 self.gripper.jog(self.cycle_release_mm)
             if not self._gripper_wait():
@@ -2450,7 +2450,7 @@ def _parse():
     ap.add_argument("--cycle-repeat", type=int, default=1, help="how many times C runs the whole cycle")
     ap.add_argument("--cycle-release-mm", type=float, default=10.0,
                     help="cycle: release by opening the jaws only this much wider than the grip (needs the mm calibration)")
-    ap.add_argument("--cycle-grip-mm", type=float, default=20.0,
+    ap.add_argument("--cycle-grip-mm", type=float, default=10.0,
                     help="cycle pick: close the jaws at most this much (stops on a part; nothing held = go on)")
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
