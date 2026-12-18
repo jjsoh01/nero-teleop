@@ -336,6 +336,7 @@ class SpaceMouseTeleop:
         self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 0.25, 0.5
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
+        self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
         self.depth_guard = None                   # set in main when the camera worker is present
         self.elbow_joint = 3                      # , . : null-space nudge on this joint (1-based) = elbow swivel
@@ -1643,7 +1644,7 @@ class SpaceMouseTeleop:
         at the station). Integrates only when the IMU is quasi-static (LevelController gates), so it trims
         during slow parts / rail waits and keeps that tilt while fast. None = no IMU reference."""
         if (self.level_ctrl is None or self.imu is None or self.level is None
-                or getattr(self.level, "u_ref_imu", None) is None):
+                or getattr(self.level, "u_ref_imu", None) is None or not self.transit_level):
             return None
         ctrl = self.level_ctrl
         ctrl.reset()
@@ -1653,7 +1654,10 @@ class SpaceMouseTeleop:
             v = float(np.linalg.norm(p - last["p"])) / dt if "p" in last else 0.0
             w = float(np.linalg.norm(log_rot(R @ last["R"].T))) / dt if "R" in last else 0.0
             last["p"], last["R"] = p, R
+            if rot_corr.hold:                      # rack zone: keep the tilt found so far, do not trim here
+                return ctrl.R_corr @ R
             return ctrl.update(self.imu.latest(), R, v, w, dt)
+        rot_corr.hold = False                      # set by path_smooth for the slow rack zones (2026-12-18)
         return rot_corr
 
     def replay_transit(self, st_to):
@@ -1680,6 +1684,8 @@ class SpaceMouseTeleop:
         n_ev = len(rail_path.events(rec))
         eff = self.replay_speed
         lev = self._transit_leveler()             # IMU ON while driving between stations, OFF at the station
+        if lev is None and not self.transit_level:
+            print("[teleop]   IMU leveling during the drive: OFF (--no-transit-level) — joints as recorded")
 
         t_last = float(rec["t"][-1])
         seg = {"first": True}
@@ -2254,6 +2260,9 @@ def _parse():
                          "of / going into the rack) follow your recorded path unsmoothed at --replay-slow-speed; 0 = off "
                          "(before 2026-12-18: smoothed and fast up to the station)")
     ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] in that zone")
+    ap.add_argument("--no-transit-level", action="store_true",
+                    help="no IMU leveling while a recorded drive is replayed (the joints as recorded; test for wrist "
+                         "nodding: the leveler trims in bursts wherever the drive is slow)")
     ap.add_argument("--replay-no-fit", action="store_true",
                     help="ROLLBACK: do not shift the drive's first / last --replay-slow-mm onto the arm / the re-taught "
                          "station (encoder drift; before 2026-12-18 the drive ended at the old pose)")
@@ -2505,6 +2514,7 @@ def main():
         tele.replay_tol_m, tele.replay_qdot, tele.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
         tele.replay_slow_m, tele.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
         tele.replay_fit = not a.replay_no_fit
+        tele.transit_level = not a.no_transit_level
         tele.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
         if camera is not None and hasattr(camera, "latest_frame") and not a.no_depth_guard and tele.transit_m is not None:
             from depth_guard import DepthGuard  # noqa: WPS433

@@ -420,6 +420,15 @@ def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, 
                      max_deg=fit_max_deg, log=log, tag=tag)
 
     def run(q_p, t_p, qdot_cap, in_rack=False):
+        if rot_corr is not None and hasattr(rot_corr, "hold"):
+            rot_corr.hold = in_rack                # IMU: keep the correction, no trimming next to the rack
+        try:
+            return _run(q_p, t_p, qdot_cap, in_rack)
+        finally:
+            if rot_corr is not None and hasattr(rot_corr, "hold"):
+                rot_corr.hold = False
+
+    def _run(q_p, t_p, qdot_cap, in_rack):
         if tool_mode:
             # inside the rack zone the elbow stays as it is (no sweep next to the rack); outside it is pulled
             # back toward the recorded posture
