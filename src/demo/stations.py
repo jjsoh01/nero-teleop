@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import os
 from dataclasses import dataclass, field, fields, asdict
 
@@ -196,6 +197,72 @@ def load_path_any(name_from, name_to, directory=STATIONS_DIR):
         rec["rail_events"], rec["rail0"] = rail_path.reverse(back.get("rail_events") or [], len(rec["q"]), back.get("rail0"))
     rec["note"] = f"reverse of {name_to} → {name_from}"
     return rec, True
+
+
+def compose_via_mid(name_from, name_to, directory=STATIONS_DIR, fk=None, max_gap_deg=30.0, bridge_qdot=0.3,
+                    clear_m=0.08):
+    """No drive name_from ↔ name_to was recorded (e.g. 96-well place → 24-well pick, 2026-12-18: the arm then
+    went straight and hit things): join the two drives recorded toward the mid point — name_from → mid as
+    driven, then name_to → mid played backwards. They are joined where they come closest in joints (fk given:
+    both points at least clear_m from their station, i.e. out of the rack; same rail sensor, so no extra rail
+    trip), with a short joint bridge; without such a point at the two mid poses (rail move there if needed).
+    → (rec, note) or (None, why). Refused when the join is more than max_gap_deg apart in some joint
+    (another elbow / another place in the room: the bridge would swing the arm)."""
+    A = load_path(name_from, "mid", directory)
+    Bf = load_path(name_to, "mid", directory)
+    if A is None or Bf is None:
+        miss = " and ".join(f"{n} → mid" for n, r in ((name_from, A), (name_to, Bf)) if r is None)
+        return None, f"no drive {miss} recorded (press w at the mid point after leaving the station)"
+    import rail_path  # noqa: WPS433
+    qA, tA = np.asarray(A["q"], float), np.asarray(A["t"], float) - float(A["t"][0])
+    B = dict(Bf)
+    B["q"] = np.asarray(Bf["q"], float)[::-1].copy()
+    B["t"] = (float(Bf["t"][-1]) - np.asarray(Bf["t"], float))[::-1].copy()
+    if Bf.get("rail_events") or Bf.get("rail0") is not None:
+        B["rail_events"], B["rail0"] = rail_path.reverse(Bf.get("rail_events") or [], len(B["q"]), Bf.get("rail0"))
+    qB, tB = B["q"], B["t"]
+    nA, nB = len(qA), len(qB)
+    i, j = nA - 1, 0                                       # default: the two mid poses
+    if fk is not None:
+        pA = np.array([fk(x)[1] for x in qA])
+        pB = np.array([fk(x)[1] for x in qB])
+        okA = np.linalg.norm(pA - pA[0], axis=1) >= clear_m
+        okB = np.linalg.norm(pB - pB[-1], axis=1) >= clear_m
+        rA, rB = rail_at_samples(A), rail_at_samples(B)
+        G = np.abs(qA[:, None, :] - qB[None, :, :]).max(axis=2)
+        valid = okA[:, None] & okB[None, :]
+        if rA is not None or rB is not None:
+            ra = np.array(rA if rA is not None else [None] * nA, dtype=object)
+            rb = np.array(rB if rB is not None else [None] * nB, dtype=object)
+            same = (ra[:, None] == rb[None, :]) & (ra[:, None] != None)          # noqa: E711
+            valid &= same
+        if valid.any():
+            G = np.where(valid, G, np.inf)
+            i, j = np.unravel_index(int(np.argmin(G)), G.shape)
+            i, j = int(i), int(j)
+    gap = float(np.abs(qA[i] - qB[j]).max())
+    if math.degrees(gap) > max_gap_deg:
+        return None, (f"the drives {name_from} → mid and {name_to} → mid come no closer than {math.degrees(gap):.0f} deg "
+                      f"in a joint (> {max_gap_deg:.0f}: another elbow / spot) — record a drive {name_from} → {name_to}")
+    t_bridge = max(gap / bridge_qdot, 0.5)
+    q = np.vstack([qA[:i + 1], qB[j:]])
+    t = np.concatenate([tA[:i + 1], tA[i] + t_bridge + (tB[j:] - tB[j])])
+    evA = [e for e in rail_path.events(A) if e["i_d"] <= i]
+    railA = evA[-1]["to"] if evA else A.get("rail0")
+    evB, railB = rail_path.trim(rail_path.events(B), B.get("rail0"), j)
+    ev = list(evA)
+    moved = railA is not None and railB is not None and railA != railB
+    if moved:                                              # only when joined at the two mid poses
+        ev.append(dict(i_s=i, i_d=i + 1, t_s=None, t_d=None, ok=True, cmd="", **{"from": railA, "to": railB}))
+    ev += rail_path.shift(evB, i + 1)
+    where = "at the two mid poses" if (i == nA - 1 and j == 0) else f"where they come closest ({i}/{nA}, {j}/{nB})"
+    note = (f"{name_from} → mid + reverse({name_to} → mid), joined {where}, {math.degrees(gap):.0f} deg apart "
+            f"(bridged {t_bridge:.1f} s)" + (f", rail {railA} → {railB} there" if moved else ""))
+    rec = dict(name_from=name_from, name_to=name_to, t=t, q=q, note=note)
+    if A.get("rail0") is not None or ev:
+        rec["rail0"] = A.get("rail0")
+        rec["rail_events"] = rail_path.finalize(ev, len(q))
+    return rec, note
 
 
 def rail_at_samples(rec):

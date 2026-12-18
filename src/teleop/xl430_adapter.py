@@ -78,6 +78,7 @@ class XL430TeleopGripper:
         self.is_open = True
         self.grasped = False
         self.busy = False
+        self.n_fail = 0                          # commands that failed (also after the retry) — the cycle checks it
         self.status_line = "gripper: connecting"
         self.open_m = (cfg.gap_open_mm or 0.0) * 1e-3
         self._q = queue.Queue()
@@ -137,10 +138,17 @@ class XL430TeleopGripper:
             if cmd == "quit":
                 break
             self.busy = True
-            try:
-                self._exec(cmd, args)
-            except Exception as e:  # noqa: BLE001
-                self.log(f"[gripper] {cmd} failed: {e.__class__.__name__}: {e}")
+            for attempt in (1, 2):               # a lost status packet now and then (logs 2026-12-18): one retry
+                try:
+                    self._exec(cmd, args)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    if attempt == 1 and cmd in ("open", "jog"):
+                        self.log(f"[gripper] {cmd} failed ({e.__class__.__name__}: {e}) — retrying once")
+                        time.sleep(0.3)
+                        continue
+                    self.n_fail += 1
+                    self.log(f"[gripper] {cmd} failed: {e.__class__.__name__}: {e}")
             self.busy = False
             self._refresh_status()
 

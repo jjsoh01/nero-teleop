@@ -345,6 +345,15 @@ class Panel:
             if body.get("dir") not in ("u", "d") or not 0.05 <= secs <= 10.0:
                 return False, "bad jog"
             return self.ctl.send(dict(cmd="rail_jog", dir=body["dir"], s=secs))
+        if path == "/api/cmd" and body.get("cmd") == "cycle":
+            spec = str(body.get("spec", "")).strip()
+            try:
+                rep = int(body.get("repeat", 1))
+            except (TypeError, ValueError):
+                rep = 0
+            if not spec or len(spec) > 300 or not 1 <= rep <= 100:
+                return False, "bad cycle"
+            return self.ctl.send(dict(cmd="cycle", spec=spec, repeat=rep))
         if path == "/api/cmd":
             if body.get("cmd") != "delete_station" or not str(body.get("name", "")).strip():
                 return False, "bad command"

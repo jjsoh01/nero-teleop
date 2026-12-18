@@ -391,6 +391,11 @@ class SpaceMouseTeleop:
         self._rail_armed_t = 0.0                  # x pressed: the next 1..4 within 3 s moves the rail
         self.control = None                       # control_link.ControlServer (--control-listen, tools/gui_pc.py)
         self._estop_release_req = False           # set by the panel link thread, done by the loop (step)
+        self.cycle_pairs, self.cycle_repeat = [], 1   # --cycle / the panel's cycle field
+        self._cycle_stop = False                  # panel: stop after the current pair (link thread)
+        self._cycle_tag = None                    # "1/2 pick pick_30" while a cycle runs (status / panel)
+        self.cycle_release_mm = 10.0              # cycle release: jaws this much wider than the grip
+        self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
         self._stations_cache, self._stations_t = [], 0.0
@@ -760,7 +765,9 @@ class SpaceMouseTeleop:
         rec = self.path_rec
         return dict(
             estop=self.s.estop.is_set(),
-            busy=busy, busy_what=(self._busy_what or "automatic move") if busy else None,
+            busy=busy, busy_what=((f"[cycle {self._cycle_tag}] " if self._cycle_tag else "")
+                                  + (self._busy_what or "automatic move")) if busy else None,
+            cycle=self._cycle_tag,
             mode="LOCK" if self.locked else "FREE", fine=bool(self.fine), hold=bool(self.hold),
             yaw_locked=bool(self.yaw_locked), level_frozen=bool(self.level_frozen),
             p=[round(float(v), 4) for v in self.p], yaw=round(self._yaw_deg(), 1),
@@ -782,8 +789,18 @@ class SpaceMouseTeleop:
 
     def _control_cmd(self, msg):
         """Panel commands that are not keys (run on the loop thread, like a key)."""
-        if self.s.estop.is_set() and msg.get("cmd") == "rail_jog":
-            print("[teleop] E-STOP is latched: rail jog ignored — release first")
+        if self.s.estop.is_set() and msg.get("cmd") in ("rail_jog", "cycle"):
+            print(f"[teleop] E-STOP is latched: {msg.get('cmd')} ignored — release first")
+            return
+        if msg.get("cmd") == "cycle":
+            try:
+                pairs = self.parse_cycle(msg.get("spec"))
+                rep_n = max(1, min(int(msg.get("repeat") or 1), 100))
+            except (ValueError, TypeError) as e:
+                print(f"[cycle] not started: {e}")
+                return
+            self.cycle_pairs, self.cycle_repeat = pairs, rep_n
+            self.run_cycle()
             return
         if msg.get("cmd") == "rail_jog":
             self.rail_jog(msg.get("dir"), msg.get("s"))
@@ -816,6 +833,10 @@ class SpaceMouseTeleop:
                 self.rail.stop()                  # the arm rides on the rail: a replay may be moving it
             print("[teleop] ARM E-STOP (button panel): automatic move aborted, arm held where it is"
                   + (", rail stopped" if self.rail is not None else "") + " — puck / keys locked until released")
+            return
+        if what == "cycle_stop":
+            self._cycle_stop = True
+            print("[cycle] stop requested — ends after the current pick & place (part placed); E-stop to stop now")
             return
         if what == "arm_release":
             self._estop_release_req = True        # done by the loop thread (it owns the streamer target)
@@ -908,14 +929,15 @@ class SpaceMouseTeleop:
         actions = {"l": self.toggle_lock, "S": self.resync, "p": self.save_point,
                    "t": self.save_station, "a": self.set_approach,
                    "r": lambda: self.toggle_record("path"), "e": lambda: self.toggle_record("episode"),
-                   "g": self.gripper_toggle, "i": self.imu_set_level, "k": self.imu_fit_mount,
+                   "g": self.gripper_toggle, "o": lambda: self.gripper_toggle(True),
+                   "G": lambda: self.gripper_toggle(False), "i": self.imu_set_level, "k": self.imu_fit_mount,
                    "V": self.save_camera_frame, "v": self.show_tags, "m": self.mouse_map, "c": self.camera_fit,
                    "b": self.go_back_to_station, "h": lambda: self.teach_hover("pick"), "j": lambda: self.teach_hover("place"),
                    "H": lambda: self.teach_hover(pose_only=True),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True),
                    "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop,
-                   "E": self.estop_release_key}
+                   "E": self.estop_release_key, "C": self.run_cycle}
         if self._rail_armed_t and k != "x":
             armed, self._rail_armed_t = time.monotonic() - self._rail_armed_t < 3.0, 0.0
             if armed and k in "0123456789":
@@ -1107,7 +1129,8 @@ class SpaceMouseTeleop:
         self.level_frozen = False
         print(f"[teleop] mode → {'LOCK (roll/pitch 0, yaw only)' if self.locked else 'FREE (6 DoF)'}")
 
-    def gripper_toggle(self):
+    def gripper_toggle(self, open_=None):
+        """g toggles; o opens, G grips (2026-12-18: separate buttons — the toggle could go the wrong way)."""
         if self.gripper is None:
             print("[teleop] no gripper (--gripper)")
             return
@@ -1116,7 +1139,10 @@ class SpaceMouseTeleop:
             self._t_grip_key = now
             return
         self._t_grip_key = now
-        self.gripper.toggle()
+        if open_ is None:
+            self.gripper.toggle()
+        else:
+            self.gripper.set(bool(open_))
         print(f"[teleop] gripper → {'OPEN' if self.gripper.is_open else 'GRIP/CLOSE'}")
 
     # ---- saving ---------------------------------------------------------------
@@ -1666,6 +1692,15 @@ class SpaceMouseTeleop:
         import visual_align as va  # noqa: WPS433
         name_from = self.last_station.name if self.last_station is not None else None
         rec, reverse = stn.load_path_any(name_from, st_to.name) if name_from else (None, False)
+        if rec is None and name_from:
+            # e.g. 96-well place → 24-well pick: no drive between them — join their drives to the mid point
+            # (2026-12-18: without one the arm went straight and hit things)
+            rec, why = stn.compose_via_mid(name_from, st_to.name, fk=self.s.fk)
+            if rec is None:
+                print(f"[teleop] no recorded drive {name_from} ↔ {st_to.name}, and joining via the mid points "
+                      f"is not possible: {why} — NOT going (drive there with the puck, or record that drive)")
+                return False
+            print(f"[teleop] no recorded drive {name_from} ↔ {st_to.name}: {why}")
         if rec is None:
             return None
         if reverse:
@@ -1741,15 +1776,16 @@ class SpaceMouseTeleop:
         return True
 
     def descend(self):
-        """d: go from the aligned hover pose down to the stored grasp pose of the last station."""
+        """d: go from the aligned hover pose down to the stored grasp pose of the last station.
+        → True when the grasp pose was reached (the cycle runner checks it)."""
         import visual_align as va  # noqa: WPS433
         st = self.last_station
         if st is None or st.T_pre_grasp is None:
             print("[teleop] no approach stored for the last station (teach with h, or t then a)")
-            return
+            return False
         if (self.camera is not None and (st.plate_reference is not None or st.anchors_grasp)
                 and not self._vision_ok(f"d (camera-checked descent into {st.name})")):
-            return                                  # never fall back to a blind descent when the view is missing
+            return False                            # never fall back to a blind descent when the view is missing
         self._wizard_begin(f"DESCEND to the grasp pose of {st.name}" + (" (camera-guided)" if st.anchors_grasp and self.camera is not None else ""))
         if self.imu_mode == "checkpoint":
             self._fold_trim()                       # no leveling here: the hover was camera-aligned last
@@ -1760,7 +1796,7 @@ class SpaceMouseTeleop:
             self._wizard_end()
             self._sync_target()
             print("[plate] at grasp pose" if ok else "[plate] grasp pose not reached")
-            return
+            return bool(ok)
         if st.anchors_grasp and self.camera is not None:
             r = va.servo_descend(self.s, self.detect_tags, st, self.T_tool_cam, v=0.01, w=0.1, log=lambda *m: None)
             self.s.hold(0.4)
@@ -1769,12 +1805,18 @@ class SpaceMouseTeleop:
             print(f"[teleop] {st.name} grasp pose: {r['steps']} guided steps (translation only), blind {r['blind_mm']:.0f} mm, "
                   f"final {r['final_mm']:.2f} mm / {r['final_deg']:.2f}° vs the taught view, attitude turned "
                   f"{r.get('turned_deg', 0):.2f}°  {'OK' if r['ok'] else 'FAIL: ' + r['reason']}")
-            return
+            # the final alignment may stop just above its tolerance (0.6 mm / 0.7 deg "did not converge"): that
+            # grasp pose is still good — the cycle only stops on a real miss
+            why = str(r.get("reason", ""))
+            near = (math.isfinite(r["final_mm"]) and r["final_mm"] < 1.5 and r["final_deg"] < 1.5
+                    and not any(w in why for w in ("rejected", "E-STOP", "unavailable", "not seen", "lost")))
+            return bool(r["ok"] or near)
         ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=0.01, w=0.1)
         self.s.hold(0.4)
         self._wizard_end()
         self._sync_target()
         print(f"[teleop] at the grasp pose of {st.name} (blind descent)" if ok else f"[teleop] descend rejected: {self.s.last_reject}")
+        return bool(ok)
 
     def lift(self):
         """u: back up from the grasp pose to the hover pose (inverse of the approach)."""
@@ -1783,7 +1825,20 @@ class SpaceMouseTeleop:
         st = self.last_station
         if st is None or st.T_pre_grasp is None:
             print("[teleop] no approach stored for the last station")
-            return
+            return False
+        up_m = self.lift_up.get(st.name)
+        if up_m:
+            # e.g. TIPBOX place (2026-12-18: the top touched on the way out): straight up only, no tag align
+            self._wizard_begin(f"LIFT {st.name}: straight up {up_m*1e3:.0f} mm")
+            self._freeze_level("leaving the jig")
+            ok = self.s.move_line(self.s.p + up_m * np.asarray(self.s.up, float), self.s.R.copy(), v=0.01, w=0.1,
+                                  **va._acc_kw())
+            self.s.hold(0.3)
+            self._wizard_end()
+            self._sync_target()
+            print(f"[teleop] {st.name}: lifted straight up {up_m*1e3:.0f} mm" if ok
+                  else f"[teleop] lift rejected: {self.s.last_reject}")
+            return bool(ok)
         self._wizard_begin(f"LIFT back to the hover pose of {st.name}" + (" (then tag-aligned)" if st.anchor is not None and self.camera is not None else ""))
         self._freeze_level("leaving the jig")
         ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.01, w=0.1)
@@ -1801,6 +1856,136 @@ class SpaceMouseTeleop:
         else:
             print(f"[teleop] back at the hover pose of {st.name}"
                   + (f" → tag align {res.iters} it {'OK' if res.ok else 'FAIL: ' + res.reason}" if res is not None else ""))
+        return bool(ok)
+
+    # ---- pick & place cycle (2026-12-18) ---------------------------------------------
+    def parse_cycle(self, spec):
+        """'pick_30>place_2, pick_25>place_1' (or tag ids '30>2, 25>1': first = pick_N, second = place_N)
+        → [(pick, place), ...] of existing stations, or raises ValueError with the reason."""
+        import stations as stn  # noqa: WPS433
+        have = set(stn.list_stations())
+        pairs = []
+        for item in str(spec or "").replace(";", ",").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ">" not in item:
+                raise ValueError(f"{item!r}: write pick>place, e.g. pick_30>place_2")
+            a, b = (x.strip() for x in item.split(">", 1))
+            a = f"pick_{a}" if a.isdigit() else a
+            b = f"place_{b}" if b.isdigit() else b
+            for n in (a, b):
+                if n not in have:
+                    raise ValueError(f"no station {n} (saved: {', '.join(sorted(have)) or 'none'})")
+            pairs.append((a, b))
+        if not pairs:
+            raise ValueError("empty cycle — e.g. pick_30>place_2, pick_25>place_1")
+        return pairs
+
+    def _gripper_wait(self, timeout=12.0):
+        """Keep streaming until the gripper worker has nothing queued and is idle."""
+        g = self.gripper
+        t_end = time.monotonic() + timeout
+        self.s.hold(0.3)                                   # let the worker pick the command up
+        while time.monotonic() < t_end:
+            if not getattr(g, "busy", False) and (not hasattr(g, "_q") or g._q.empty()):
+                return True
+            self.s.hold(0.1)
+        return False
+
+    def _cycle_aligned(self, st, mm=2.5, deg=1.5):
+        """At st's hover and on its tag (the cycle does not go down on a failed alignment). → (ok, text)."""
+        import visual_align as va  # noqa: WPS433
+        if self.last_station is None or self.last_station.name != st:
+            return False, f"not at {st} (at {getattr(self.last_station, 'name', None)})"
+        if self.camera is None:
+            return True, "no camera"
+        sc = va.station_correction(self.last_station, self.detect_tags(), self.T_tool_cam)
+        if sc is None:
+            return False, "its tag is not in view"
+        e_mm, e_deg = float(np.linalg.norm(sc[1])) * 1e3, math.degrees(float(np.linalg.norm(sc[2])))
+        return (e_mm < mm and e_deg < deg), f"{e_mm:.2f} mm / {e_deg:.2f}° from the taught view"
+
+    def _cycle_station(self, name, pick, tag):
+        """go → check the alignment → d → grip / release → u. → (ok, why)."""
+        what = "pick" if pick else "place"
+        if self.s.estop.is_set():
+            return False, "E-STOP"
+        print(f"[cycle] {tag} {what} {name}: go")
+        self.go_back_to_station(name)
+        if self.s.estop.is_set():
+            return False, "E-STOP"
+        ok, txt = self._cycle_aligned(name)
+        print(f"[cycle] {tag} at {name}: {txt}")
+        if not ok:
+            return False, f"not aligned at {name}: {txt}"
+        print(f"[cycle] {tag} {name}: d")
+        if not self.descend() or self.s.estop.is_set():
+            return False, f"descend into {name} failed"
+        if self.gripper is not None:
+            # release = jaws only cycle_release_mm wider than the grip (2026-12-18, user: the full open did not
+            # work well; nothing else) — the next pick grips from there
+            print(f"[cycle] {tag} {name}: " + ("grip" if pick else f"release (+{self.cycle_release_mm:.0f} mm)"))
+            n_fail = getattr(self.gripper, "n_fail", 0)
+            if pick:
+                self.gripper.set(False)
+            else:
+                self.gripper.jog(self.cycle_release_mm)
+            if not self._gripper_wait():
+                return False, "the gripper did not finish"
+            if getattr(self.gripper, "n_fail", 0) != n_fail:
+                return False, f"the gripper command failed at {name} (see [gripper]) — not lifting"
+            if pick and not getattr(self.gripper, "grasped", True):
+                print(f"[cycle] {tag} {name}: nothing held — lifting back out")
+                self.lift()
+                return False, f"nothing gripped at {name}"
+        print(f"[cycle] {tag} {name}: u")
+        if not self.lift() or self.s.estop.is_set():
+            return False, f"lift out of {name} failed"
+        return True, ""
+
+    def run_cycle(self, pairs=None, repeat=None):
+        """C / panel ▶: pick → place for each pair in turn (go, align, d, grip, u, go, align, d, release, u),
+        repeat times. Stops at the first failure (alignment off, descend / lift rejected, nothing gripped,
+        E-stop) where it is; the panel's cycle-stop ends it after the current pair (part placed)."""
+        pairs = pairs if pairs is not None else self.cycle_pairs
+        repeat = max(1, int(repeat if repeat is not None else self.cycle_repeat))
+        if not pairs:
+            print("[cycle] no cycle set — --cycle 'pick_30>place_2, pick_25>place_1' or the panel's cycle field")
+            return False
+        if self.gripper is None:
+            print("[cycle] no gripper (--xl430) — not starting")
+            return False
+        if self.s.estop.is_set():
+            print("[cycle] E-STOP is latched — release first")
+            return False
+        if self.path_rec is not None:
+            print(f"[cycle] a drive from {self.path_rec.get('from')} is being recorded — finish it (w / j) first")
+            return False
+        self._cycle_stop = False
+        total = len(pairs) * repeat
+        print(f"[cycle] START: {' , '.join(f'{a} → {b}' for a, b in pairs)}" + (f"  x{repeat}" if repeat > 1 else ""))
+        t0 = time.monotonic()
+        n = 0
+        for _ in range(repeat):
+            for pick, place in pairs:
+                n += 1
+                tag = f"{n}/{total}"
+                for name, is_pick in ((pick, True), (place, False)):
+                    self._cycle_tag = f"{tag} {'pick' if is_pick else 'place'} {name}"
+                    try:
+                        ok, why = self._cycle_station(name, is_pick, tag)
+                    finally:
+                        self._cycle_tag = None
+                    if not ok:
+                        print(f"[cycle] STOPPED at {tag} ({name}): {why} — the arm stays here")
+                        return False
+                print(f"[cycle] {tag} done: {pick} → {place}  ({time.monotonic() - t0:.0f} s so far)")
+                if self._cycle_stop and n < total:
+                    print(f"[cycle] stopped after {tag} (cycle stop)")
+                    return False
+        print(f"[cycle] DONE: {total} pick & place in {time.monotonic() - t0:.0f} s")
+        return True
 
     def set_approach(self):
         import stations as stn  # noqa: WPS433
@@ -2073,7 +2258,7 @@ class SpaceMouseTeleop:
         t0 = next_t = time.perf_counter()
         n = 0
         print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  H re-teach pose only  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
-              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  E release E-stop (panel red button)  q quit")
+              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  E release E-stop (panel red button)  C cycle (--cycle)  o open  G grip  q quit")
         try:
             while not self.quit:
                 now = time.perf_counter()
@@ -2260,6 +2445,14 @@ def _parse():
                          "of / going into the rack) follow your recorded path unsmoothed at --replay-slow-speed; 0 = off "
                          "(before 2026-12-18: smoothed and fast up to the station)")
     ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] in that zone")
+    ap.add_argument("--cycle", default="", metavar="'pick_30>place_2, pick_25>place_1'",
+                    help="pick & place cycle for key C / the panel (pick>place pairs in order; tag ids work: 30>2)")
+    ap.add_argument("--cycle-repeat", type=int, default=1, help="how many times C runs the whole cycle")
+    ap.add_argument("--cycle-release-mm", type=float, default=10.0,
+                    help="cycle: release by opening the jaws only this much wider than the grip (needs the mm calibration)")
+    ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
+                    help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
+                         "touched on the way out). '' = off")
     ap.add_argument("--no-transit-level", action="store_true",
                     help="no IMU leveling while a recorded drive is replayed (the joints as recorded; test for wrist "
                          "nodding: the leveler trims in bursts wherever the drive is slow)")
@@ -2515,6 +2708,22 @@ def main():
         tele.replay_slow_m, tele.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
         tele.replay_fit = not a.replay_no_fit
         tele.transit_level = not a.no_transit_level
+        tele.cycle_release_mm = float(a.cycle_release_mm)
+        for item in filter(None, (x.strip() for x in a.lift_up.split(","))):
+            try:
+                n, mm = item.split(":")
+                tele.lift_up[n.strip()] = float(mm) * 1e-3
+            except ValueError:
+                print(f"[teleop] --lift-up {item!r} ignored (STATION:MM)")
+        if tele.lift_up:
+            print("[teleop] u lifts straight up only at: " + ", ".join(f"{n} {m*1e3:.0f} mm" for n, m in tele.lift_up.items()))
+        if a.cycle:
+            try:
+                tele.cycle_pairs, tele.cycle_repeat = tele.parse_cycle(a.cycle), max(1, a.cycle_repeat)
+                print(f"[cycle] C runs: {', '.join(f'{x} → {y}' for x, y in tele.cycle_pairs)}"
+                      + (f" x{tele.cycle_repeat}" if tele.cycle_repeat > 1 else ""))
+            except ValueError as e:
+                print(f"[cycle] --cycle ignored: {e}")
         tele.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
         if camera is not None and hasattr(camera, "latest_frame") and not a.no_depth_guard and tele.transit_m is not None:
             from depth_guard import DepthGuard  # noqa: WPS433

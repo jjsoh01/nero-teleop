@@ -146,12 +146,25 @@
     <div class="row stations" id="stations"><span class="note">텔레옵 연결 후 표시</span></div>
     <div class="row">
       <button class="big" data-k="d">⬇ 내려가기<kbd>d</kbd></button>
-      <button class="big" data-k="g">✊ 그리퍼<kbd>g</kbd></button>
+      <button class="big" data-k="o">✋ 열기<kbd>o</kbd></button>
+      <button class="big" data-k="G">✊ 잡기<kbd>G</kbd></button>
       <button class="big" data-k="u">⬆ 올리기<kbd>u</kbd></button>
       <button data-k="b">최근 스테이션<kbd>b</kbd></button>
       <button data-k="0">목록 출력<kbd>0</kbd></button>
     </div>
     <p class="note">예: 픽 30 → 내려가기 → 그리퍼 → 올리기 → 플레이스 → 내려가기 → 그리퍼 → 올리기 → 픽 30. 경로가 저장돼 있으면 레일도 함께 재생된다.</p>
+  </section>
+
+  <!-- cycle -->
+  <section class="wide">
+    <h2>사이클 — 픽 → 플레이스를 순서대로 자동 (이동·정렬·d·그리퍼·u)</h2>
+    <div class="row">
+      <label>순서 <input type="text" id="cy-spec" style="width:340px" placeholder="pick_30>place_2, pick_25>place_1"></label>
+      <label>반복 <input type="number" id="cy-rep" min="1" max="100" value="1"></label>
+      <button class="big" id="cy-run" data-cy="1">▶ 사이클 시작</button>
+      <button id="cy-stop" title="지금 하는 픽앤플레이스(플레이스까지) 끝나면 멈춤. 바로 멈추려면 ■ 팔 비상정지">■ 이번 것 끝나고 멈춤</button>
+    </div>
+    <p class="note" id="cy-preview">픽>플레이스 를 쉼표로. 태그 번호만 써도 됨 (30>2 = pick_30>place_2). 정렬이 안 맞거나 d·u 실패, 아무것도 안 잡히면 그 자리에서 멈춤.</p>
   </section>
 
   <!-- rail -->
@@ -200,7 +213,8 @@
       <button data-k="y" id="b-yaw">yaw 잠금<kbd>y</kbd></button>
     </div>
     <div class="row">
-      <button data-k="g">그리퍼 열기/잡기<kbd>g</kbd></button>
+      <button data-k="o">그리퍼 열기<kbd>o</kbd></button>
+      <button data-k="G">그리퍼 잡기<kbd>G</kbd></button>
       <button data-k="[">간격 −5<kbd>[</kbd></button>
       <button data-k="]">간격 +5<kbd>]</kbd></button>
     </div>
@@ -303,6 +317,33 @@ document.querySelectorAll("[data-jog]").forEach(b => b.addEventListener("click",
 const armStop = () => post("/api/urgent", {what: "arm_stop"});
 $("armstop").addEventListener("click", armStop);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); armStop(); } }, true);
+// ---- cycle
+const cySpec = $("cy-spec"), cyRep = $("cy-rep");
+cySpec.value = localStorage.getItem("nero-cycle") || "pick_30>place_2, pick_25>place_1";
+cyRep.value = localStorage.getItem("nero-cycle-rep") || "1";
+function cyNames(spec) {
+  return spec.split(/[,;]/).map(s => s.trim()).filter(Boolean).map(s => {
+    const [a, b] = s.split(">").map(x => (x || "").trim());
+    return [/^\d+$/.test(a) ? "pick_" + a : a, /^\d+$/.test(b || "") ? "place_" + b : b];
+  });
+}
+function cyPreview() {
+  const p = cyNames(cySpec.value);
+  if (!p.length) return;
+  $("cy-preview").textContent = p.map(([a, b], i) => `${i + 1}. ${labels[a] || a} → ${labels[b] || b || "?"}`).join("   ")
+    + (parseInt(cyRep.value) > 1 ? `   ×${cyRep.value}` : "");
+}
+cySpec.addEventListener("input", () => { localStorage.setItem("nero-cycle", cySpec.value); cyPreview(); });
+cyRep.addEventListener("input", () => { localStorage.setItem("nero-cycle-rep", cyRep.value); cyPreview(); });
+$("cy-run").addEventListener("click", () => {
+  const p = cyNames(cySpec.value);
+  if (!p.length) { toast("사이클 순서를 먼저 써줘: pick_30>place_2, pick_25>place_1"); return; }
+  const txt = p.map(([a, b]) => `${labels[a] || a} → ${labels[b] || b}`).join(", ");
+  if (!confirm(`사이클 시작?\n\n${txt}${parseInt(cyRep.value) > 1 ? "  ×" + cyRep.value : ""}\n\n팔이 혼자 계속 움직임. 위험하면 ■ 팔 비상정지 / Esc.`)) return;
+  post("/api/cmd", {cmd: "cycle", spec: cySpec.value, repeat: parseInt(cyRep.value) || 1});
+});
+$("cy-stop").addEventListener("click", () => post("/api/urgent", {what: "cycle_stop"}));
+
 $("armrelease").addEventListener("click", () => {
   if (confirm("비상정지를 해제할까? 팔 주변이 안전한지 먼저 확인 (자동 동작은 다시 시작하지 않음)")) post("/api/urgent", {what: "arm_release"});
 });
@@ -347,7 +388,8 @@ function render() {
   $("estopbar").style.display = estop ? "flex" : "none";
   $("busy").style.display = busy && !estop ? "block" : "none";
   $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지·팔 비상정지는 바로 됨). 위험하면 ■ 팔 비상정지 / Esc.` : "";
-  document.querySelectorAll("[data-k],[data-rail],[data-jog]").forEach(b => b.disabled = !live || busy || estop);
+  document.querySelectorAll("[data-k],[data-rail],[data-jog],[data-cy]").forEach(b => b.disabled = !live || busy || estop);
+  $("cy-stop").disabled = !(live && st.cycle);
   $("railstop").disabled = $("railstop2").disabled = !live || !(st && st.rail);
   document.querySelectorAll("[data-rail],[data-jog]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
   if (!live) {
@@ -367,6 +409,7 @@ function render() {
   $("b-lock").textContent = ""; $("b-lock").append(st.mode === "LOCK" ? "LOCK → FREE" : "FREE → LOCK"); $("b-lock").insertAdjacentHTML("beforeend", "<kbd>l</kbd>");
   $("b-fine").classList.toggle("on", !!st.fine); $("b-yaw").classList.toggle("on", !!st.yaw_locked);
   renderStations(st.stations || []);
+  cyPreview();
 }
 let lastStations = "", labels = {};
 async function editLabel(n) {

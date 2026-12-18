@@ -463,6 +463,91 @@ def test_align_and_grid(tmpdir):
     assert ok and all(r["ok"] for r in aligns)
 
 
+def test_cycle(tmpdir):
+    """Drives joined via the mid points (no drive place → other pick) and the pick & place cycle runner."""
+    d = os.path.join(tmpdir, "cycle")
+    os.makedirs(d, exist_ok=True)
+    q_mid = q_at(P0 + np.array([0.0, 0.0, 0.10]))
+    def drive(a, b):                                   # station → 12 cm up → mid
+        qa = q_at(a)
+        q = np.vstack([qa + (q_mid - qa) * x for x in np.linspace(0, 1, 40)])
+        return q
+    qa = drive(P0 + np.array([0.08, 0.05, 0.0]), None)
+    qb = drive(P0 + np.array([-0.06, 0.05, 0.0]), None)
+    qb[-1] = qb[-1] + np.radians([0, 0, 0, 0, 0, 6, 0])          # the second mid pose a bit off
+    stn.save_path("place_2", "mid", np.arange(40) * 0.1, qa, directory=d, rail0="SW3", rail_events=[])
+    stn.save_path("pick_25", "mid", np.arange(40) * 0.1, qb, directory=d, rail0="SW3",
+                  rail_events=[dict(i_s=38, i_d=39, t_s=None, t_d=None, ok=True, cmd="u,sw4", **{"from": "SW3", "to": "SW4"})])
+    fk = lambda q: MODEL.fk_tcp(np.asarray(q, float))
+    rec, why = stn.compose_via_mid("place_2", "pick_25", directory=d, fk=fk)
+    assert rec is not None, why
+    assert np.allclose(rec["q"][0], qa[0], atol=1e-4) and np.allclose(rec["q"][-1], qb[0], atol=1e-4), "starts at the place, ends at the pick"
+    assert np.all(np.diff(rec["t"]) > 0)
+    ev = rec.get("rail_events") or []
+    print(f"CYCLE  joined place_2 → pick_25: {len(rec['q'])} samples, {rec['t'][-1]:.1f} s, rail moves {len(ev)} | {why}")
+    assert not ev, "joined on SW3 before pick_25's drive moved the rail: no rail trip"
+    qc = qb.copy()
+    qc[:, 0] += math.radians(50)                       # another spot / elbow: refused
+    stn.save_path("pick_9", "mid", np.arange(40) * 0.1, qc, directory=d)
+    rec, why = stn.compose_via_mid("place_2", "pick_9", directory=d, fk=fk)
+    assert rec is None and "deg" in why, why
+
+    # runner: the order of the steps and stop on the first failure
+    tele = smt.SpaceMouseTeleop(NeroStreamer(FakeRobot(q_at(P0), lag=0.05, fixed_dt=0.01), scfg(), model=MODEL),
+                                ScriptedMouse(), smt.TeleopConfig(M=M), keys=None, hud=False)
+    calls = []
+
+    class G:
+        is_open, grasped, busy, n_fail = True, False, False, 0
+        def set(self, o):
+            calls.append("open" if o else "grip")
+            self.is_open, self.grasped = bool(o), not o
+        def jog(self, mm):
+            calls.append(f"jog {mm:+.0f}")
+    tele.gripper = G()
+    tele.s.hold = lambda *a, **k: None
+    def go(name):
+        calls.append("go " + name)
+        tele.last_station = types.SimpleNamespace(name=name)
+    tele.go_back_to_station = go
+    tele._cycle_aligned = lambda name: (True, "ok")
+    tele.descend = lambda: calls.append("d") or True
+    tele.lift = lambda: calls.append("u") or True
+    real = stn.list_stations
+    stn.list_stations = lambda directory=None: ["pick_30", "place_2", "pick_25", "place_1"]
+    try:
+        pairs = tele.parse_cycle("30>2, pick_25>place_1")
+        assert pairs == [("pick_30", "place_2"), ("pick_25", "place_1")], pairs
+        assert tele.run_cycle(pairs, 1)
+        want = ["go pick_30", "d", "grip", "u", "go place_2", "d", "jog +10", "u",
+                "go pick_25", "d", "grip", "u", "go place_1", "d", "jog +10", "u"]
+        assert calls == want, calls
+        calls.clear()
+        tele.descend = lambda: calls.append("d") or tele.last_station.name != "place_2"
+        assert not tele.run_cycle(pairs, 1)
+        assert calls == ["go pick_30", "d", "grip", "u", "go place_2", "d"], calls
+        try:
+            tele.parse_cycle("30>99")
+            raise AssertionError("unknown station accepted")
+        except ValueError:
+            pass
+    finally:
+        stn.list_stations = real
+    print("CYCLE  runner: 2 pick & place in order (release = +10 mm); stops where descend fails")
+    # u at a --lift-up station: straight world up, nothing else
+    s2 = NeroStreamer(FakeRobot(q_at(P0), lag=0.05, fixed_dt=0.01), scfg(), model=MODEL)
+    t2 = smt.SpaceMouseTeleop(s2, ScriptedMouse(), smt.TeleopConfig(M=M), keys=None, hud=False)
+    t2.lift_up = {"place_27": 0.03}
+    t2.last_station = types.SimpleNamespace(name="place_27", T_pre_grasp=np.eye(4).tolist(), anchor=None)
+    p0, R0 = s2.p.copy(), s2.R.copy()
+    assert t2.lift()
+    s2.hold(0.5)
+    dp = s2.p - p0
+    print(f"LIFTUP place_27 straight up {dp @ s2.up * 1e3:.1f} mm, sideways {np.linalg.norm(dp - (dp @ s2.up) * s2.up) * 1e3:.2f} mm")
+    assert abs(dp @ s2.up - 0.03) < 1e-3 and np.linalg.norm(dp - (dp @ s2.up) * s2.up) < 1e-3
+    assert np.linalg.norm(log_rot(s2.R @ R0.T)) < 1e-3
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         test_fk_ik()
@@ -475,5 +560,6 @@ if __name__ == "__main__":
         test_align_smooth_steps()
         test_estop()
         test_replay_slow_ends()
+        test_cycle(tmp)
         test_align_and_grid(tmp)
     print("all nero checks passed")

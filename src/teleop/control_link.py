@@ -7,6 +7,9 @@ the old one):
                                             "30\\r" = go to the station of tag 30)
                     {"cmd": "delete_station", "name": "pick_30"}   run by the loop like a key
                     {"cmd": "rail_jog", "dir": "u"|"d", "s": 1.0}  short timed rail move
+                    {"cmd": "cycle", "spec": "pick_30>place_2, pick_25>place_1", "repeat": 1}  pick & place
+                                            cycle (blocks the loop until done); {"urgent": "cycle_stop"} ends it
+                                            after the current pair
                     {"urgent": "rail_stop"} handled at once on the link thread, even while the arm
                                             is busy with an automatic move
                     {"urgent": "arm_stop"}   software E-stop (same path): the streamer aborts the move
