@@ -258,6 +258,14 @@ def compose_via_mid(name_from, name_to, directory=STATIONS_DIR, fk=None, max_gap
     where = "at the two mid poses" if (i == nA - 1 and j == 0) else f"where they come closest ({i}/{nA}, {j}/{nB})"
     note = (f"{name_from} → mid + reverse({name_to} → mid), joined {where}, {math.degrees(gap):.0f} deg apart "
             f"(bridged {t_bridge:.1f} s)" + (f", rail {railA} → {railB} there" if moved else ""))
+    start_rail = A.get("rail0")
+    end_rail = ev[-1]["to"] if ev else start_rail
+    if ev and start_rail is not None and end_rail == start_rail:
+        # both stations on the same rail sensor: the halves went out to another sensor for their mid point
+        # (place_2 → pick_25 went SW3 → SW4 → SW3, 2026-12-18) — the rail stays, the arm moves as recorded
+        trip = " → ".join([start_rail] + [e["to"] for e in ev])
+        ev = []
+        note += f"; rail stays at {start_rail} (the halves went {trip})"
     rec = dict(name_from=name_from, name_to=name_to, t=t, q=q, note=note)
     if A.get("rail0") is not None or ev:
         rec["rail0"] = A.get("rail0")

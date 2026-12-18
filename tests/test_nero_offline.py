@@ -486,6 +486,9 @@ def test_cycle(tmpdir):
     ev = rec.get("rail_events") or []
     print(f"CYCLE  joined place_2 → pick_25: {len(rec['q'])} samples, {rec['t'][-1]:.1f} s, rail moves {len(ev)} | {why}")
     assert not ev, "joined on SW3 before pick_25's drive moved the rail: no rail trip"
+    rec, why = stn.compose_via_mid("place_2", "pick_25", directory=d)        # joined at the two mid poses
+    assert rec is not None and not rec.get("rail_events") and rec.get("rail0") == "SW3", (why, rec.get("rail_events"))
+    assert "stays at SW3" in why, why
     qc = qb.copy()
     qc[:, 0] += math.radians(50)                       # another spot / elbow: refused
     stn.save_path("pick_9", "mid", np.arange(40) * 0.1, qc, directory=d)
