@@ -85,6 +85,8 @@ class Demo:
         self.transit_m, self.depth_guard = None, None               # over-the-top transit height; depth guard
         self.replay_speed = 3.0                                     # recorded drive replay (path_<a>_to_<b>.json)
         self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 0.25, 0.5
+        self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
+        self.replay_fit = True                        # fit those ends onto the arm / the (re-taught) station
         self._at_station = None                                     # where the arm last arrived (for path lookup)
         self.rail = None                                            # rail_remote.RailRemote / RailLocal
 
@@ -199,24 +201,32 @@ class Demo:
         if rec is not None:
             if reverse:
                 self.log(f"[demo] no recorded drive {self._at_station} → {st.name}: playing the reverse of {st.name} → {self._at_station}")
-            rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None)
+            rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None,
+                                               fk=self.s.fk)
             if skipped > 0:
                 self.log(f"[demo] starting the route at the point nearest the arm ({skipped:.1f} s skipped)")
             self._set_leveling(False)
             import rail_path  # noqa: WPS433
 
+            t_last = float(rec["t"][-1])
+            seg = {"first": True}
+
             def follow_smooth(t, q):
                 if self.replay_smooth:
                     import path_smooth as psm  # noqa: WPS433
-                    t_r, q_r, info = psm.smooth_path(t, q, self.s.fk, tol_m=self.replay_tol_m, qdot_max=self.replay_qdot,
-                                                     qddot_max=self.replay_qddot, dt=self.s.dt)
-                    self.log(f"[demo] smoothed drive: {info['waypoints']} waypoints, {info['duration_s']:.1f} s, "
-                             f"max {info['max_dev_mm']:.0f} mm off the demonstration")
-                    return self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=self.log)[0]
+                    first, last = seg["first"], abs(float(t[-1]) - t_last) < 1e-9
+                    seg["first"] = False
+                    return psm.follow_with_slow_ends(
+                        self.s, t, q, dict(tol_m=self.replay_tol_m, qdot_max=self.replay_qdot, qddot_max=self.replay_qddot),
+                        zone_m=self.replay_slow_m, v_slow=self.replay_slow_v, slow_start=first, slow_end=last,
+                        log=self.log, tag="[demo]",
+                        q_start=self.s.q_cmd.copy() if (first and self.replay_fit) else None,
+                        q_goal=st.q_np if (last and self.replay_fit) else None)
                 return self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=self.log)[0]
 
             def follow_raw(t, q):                         # while the rail runs: as taught
-                return self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=self.log)[0]
+                import path_smooth as psm  # noqa: WPS433
+                return psm.follow_raw(self.s, t, q, log=self.log, tag="[demo]")
 
             ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=self.log)
             self.s.hold(0.4)
@@ -438,6 +448,11 @@ def main():
     ap.add_argument("--replay-tol-mm", type=float, default=15.0)
     ap.add_argument("--replay-qdot", type=float, default=0.25)
     ap.add_argument("--replay-qddot", type=float, default=0.5)
+    ap.add_argument("--replay-slow-mm", type=float, default=50.0,
+                    help="first / last mm of a replayed drive (out of / into the rack) as driven, slowly; 0 = off")
+    ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] there")
+    ap.add_argument("--replay-no-fit", action="store_true",
+                    help="ROLLBACK: do not shift the drive's ends onto the arm / the re-taught station")
     ap.add_argument("--start-at", default=None, help="station the arm is at when the recipe starts (enables the recorded drive for the first 'return')")
     ap.add_argument("--gripper", action="store_true", help="AgileX gripper through pyAgxArm")
     ap.add_argument("--xl430", nargs="?", const="auto", default=None, metavar="PORT",
@@ -563,6 +578,8 @@ def main():
     demo.replay_speed, demo._at_station = a.replay_speed, a.start_at
     demo.replay_smooth = not a.replay_raw
     demo.replay_tol_m, demo.replay_qdot, demo.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
+    demo.replay_slow_m, demo.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
+    demo.replay_fit = not a.replay_no_fit
     if a.camera and not a.dry_run and not a.no_depth_guard and demo.transit_m is not None and hasattr(cam, "latest_frame"):
         from depth_guard import DepthGuard  # noqa: WPS433
         demo.depth_guard = DepthGuard(cam, T_tool_cam, streamer, log=print)

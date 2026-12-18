@@ -334,6 +334,8 @@ class SpaceMouseTeleop:
         self.replay_speed = 3.0                   # raw replay speed-up (only with replay_smooth = False)
         self.replay_smooth = True                 # replay the smoothed, re-timed version of the recorded drive
         self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 0.25, 0.5
+        self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
+        self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
         self.depth_guard = None                   # set in main when the camera worker is present
         self.elbow_joint = 3                      # , . : null-space nudge on this joint (1-based) = elbow swivel
@@ -1664,7 +1666,8 @@ class SpaceMouseTeleop:
             return None
         if reverse:
             print(f"[teleop] no recorded drive {name_from} → {st_to.name}: playing {st_to.name} → {name_from} backwards")
-        rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None)
+        rec, skipped = stn.trim_path_to_start(rec, self.s.q_meas, rail_now=self.rail.pos if self.rail is not None else None,
+                                               fk=self.s.fk)
         if skipped > 0:
             print(f"[teleop] starting the route at the point nearest the arm ({skipped:.1f} s of it lies behind us)")
         if len(rec["q"]) < 2:
@@ -1678,23 +1681,29 @@ class SpaceMouseTeleop:
         eff = self.replay_speed
         lev = self._transit_leveler()             # IMU ON while driving between stations, OFF at the station
 
+        t_last = float(rec["t"][-1])
+        seg = {"first": True}
+
         def follow_smooth(t, q):
             nonlocal eff
             if self.replay_smooth:
                 import path_smooth as psm  # noqa: WPS433
-                t_r, q_r, info = psm.smooth_path(t, q, self.s.fk, tol_m=self.replay_tol_m, qdot_max=self.replay_qdot,
-                                                 qddot_max=self.replay_qddot, dt=self.s.dt)
-                print(f"[teleop]   smoothed: {info['waypoints']} waypoints, {info['duration_s']:.1f} s "
-                      f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path")
-                ok, eff = self.s.follow_joint_path(q_r, t_r, speedup=1.0, qdot_max=self.replay_qdot * 1.05, log=print,
-                                                   rot_corr=lev)
+                # the drive starts / ends inside a rack: its first / last replay_slow_m as driven, slowly
+                first, last = seg["first"], abs(float(t[-1]) - t_last) < 1e-9
+                seg["first"] = False
+                ok = psm.follow_with_slow_ends(
+                    self.s, t, q, dict(tol_m=self.replay_tol_m, qdot_max=self.replay_qdot, qddot_max=self.replay_qddot),
+                    zone_m=self.replay_slow_m, v_slow=self.replay_slow_v, slow_start=first, slow_end=last,
+                    rot_corr=lev, log=print, tag="[teleop]",
+                    q_start=self.s.q_cmd.copy() if (first and self.replay_fit) else None,
+                    q_goal=st_to.q_np if (last and self.replay_fit) else None)
             else:
                 ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print, rot_corr=lev)
             return ok
 
         def follow_raw(t, q):                      # while the rail runs: the taught motion at the taught pace
-            ok, _ = self.s.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=print, rot_corr=lev)
-            return ok
+            import path_smooth as psm  # noqa: WPS433
+            return psm.follow_raw(self.s, t, q, rot_corr=lev, log=print, tag="[teleop]")
 
         self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: {'smoothed' if self.replay_smooth else f'x{self.replay_speed:.0f}'} drive, "
                            f"recorded {rec['t'][-1]:.1f} s" + (f", {n_ev} rail move(s) at the taught points" if n_ev else ""))
@@ -2240,6 +2249,14 @@ def _parse():
     ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
     ap.add_argument("--replay-qdot", type=float, default=0.25, help="smoothing: joint speed cap [rad/s]")
     ap.add_argument("--replay-qddot", type=float, default=0.5, help="smoothing: joint acceleration cap [rad/s^2]")
+    ap.add_argument("--replay-slow-mm", type=float, default=50.0,
+                    help="replayed drive: its first / last this many mm (TCP distance from the station, i.e. pulling out "
+                         "of / going into the rack) follow your recorded path unsmoothed at --replay-slow-speed; 0 = off "
+                         "(before 2026-12-18: smoothed and fast up to the station)")
+    ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] in that zone")
+    ap.add_argument("--replay-no-fit", action="store_true",
+                    help="ROLLBACK: do not shift the drive's first / last --replay-slow-mm onto the arm / the re-taught "
+                         "station (encoder drift; before 2026-12-18 the drive ended at the old pose)")
     ap.add_argument("--hover-back-mm", type=float, default=0.0,
                     help="h/j: also back off this much horizontally (opposite the tool forward axis) before reading the tag — "
                          "use when the tag falls out of the camera's view straight above the grasp")
@@ -2486,6 +2503,8 @@ def main():
         tele.replay_smooth = not a.replay_raw
         tele.yaw_locked, tele.yaw_lock_on_hold = a.lock_yaw, not a.no_yaw_lock_on_hold
         tele.replay_tol_m, tele.replay_qdot, tele.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
+        tele.replay_slow_m, tele.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
+        tele.replay_fit = not a.replay_no_fit
         tele.transit_m = (a.transit_mm * 1e-3) if a.transit_mm > 0 else None
         if camera is not None and hasattr(camera, "latest_frame") and not a.no_depth_guard and tele.transit_m is not None:
             from depth_guard import DepthGuard  # noqa: WPS433

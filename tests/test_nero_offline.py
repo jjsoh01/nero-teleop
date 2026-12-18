@@ -364,6 +364,66 @@ def test_estop():
     print(f"ESTOP stopped after {dt:.2f} s ({np.linalg.norm(s.p - p0)*1e3:.0f} mm of 100), released and moving again")
 
 
+def test_replay_slow_ends():
+    """A drive that starts in a rack (2026-12-18): 40 mm straight out, then 80 mm sideways. The first
+    50 mm are replayed as driven (no smoothing, so no early sideways turn) at <= 15 mm/s; the rest smoothed."""
+    import path_smooth as psm
+    robot = FakeRobot(q_at(P0), lag=0.03)
+    s = NeroStreamer(robot, scfg(), model=MODEL)
+    p0, R0 = s.p.copy(), s.R.copy()
+    pts = [p0 + np.array([0.04 * k / 40, 0.0, 0.0]) for k in range(41)]
+    pts += [p0 + np.array([0.04, 0.08 * k / 40, 0.0]) for k in range(1, 41)]
+    q = []
+    for p in pts:                                   # "your drive": 1 mm per 50 ms sample
+        assert s.track(p, R0), s.last_reject
+        q.append(s.q_cmd.copy())
+    q = np.array(q)
+    t = np.arange(len(q)) * 0.05
+    a, b = psm.split_slow_ends(q, s.fk, 0.05, slow_start=True, slow_end=False)
+    assert b == len(q) - 1 and 54 <= a <= 57, (a, b)          # 50 mm from the start = 40 out + 30 sideways (2 mm samples)
+    t_s, q_s = psm.retime_cartesian(q[:a + 1], s.fk, v_max=0.015, a_max=0.05, dt=0.01)
+    P = np.array([s.fk(x)[1] for x in q_s])
+    v = np.linalg.norm(np.diff(P, axis=0), axis=1) / 0.01
+    out = P[np.linalg.norm(P - p0, axis=1) < 0.039]           # still inside the 40 mm pull-out
+    side = float(np.abs(out[:, 1] - p0[1]).max())
+    t_r, q_r, _ = psm.smooth_path(t, q, s.fk, tol_m=0.015, qdot_max=0.25, qddot_max=0.5)
+    Pr = np.array([s.fk(x)[1] for x in q_r])
+    side_old = float(np.abs(Pr[np.abs(Pr[:, 0] - p0[0]) < 0.039][:, 1] - p0[1]).max())
+    print(f"SLOWEND first {a} samples as driven: max {v.max()*1e3:.1f} mm/s, sideways while pulling out "
+          f"{side*1e3:.2f} mm (smoothed throughout: {side_old*1e3:.1f} mm)")
+    assert v.max() < 0.0155 and side < 0.5e-3, (v.max(), side)
+    assert psm.follow_with_slow_ends(s, t, q, dict(tol_m=0.015, qdot_max=0.25, qddot_max=0.5), log=lambda *m: None)
+    assert np.linalg.norm(s.p - pts[-1]) < 1e-3
+    # encoder drift: the station was re-taught 2 deg away (H) → the drive's end lands on it, its far part is untouched
+    goal = q[-1] + np.radians([2.0, -1.5, 1.0, 0, 1.0, 0, 0])
+    qf = psm.fit_ends(q, s.fk, 0.05, None, goal, log=lambda *m: None)
+    assert np.allclose(qf[-1], goal) and np.allclose(qf[:20], q[:20])
+    far = psm.fit_ends(q, s.fk, 0.05, None, q[-1] + np.radians([8.0, 0, 0, 0, 0, 0, 0]), log=lambda *m: None)
+    assert np.allclose(far, q)                                  # > 5 deg: not drift, not applied
+    # the arm holds the start pose with ANOTHER elbow (7-DoF): no joint swing — the tool path is followed
+    s2 = NeroStreamer(FakeRobot(q[0], lag=0.03), scfg(), model=MODEL)
+    R0, p_0 = s2.fk(q[0])
+    q_alt = None
+    for d1 in (25.0, -25.0, 40.0, -40.0):
+        cand = s2.ik_near(q[0] + np.radians([d1, 0, 0, 0, 0, 0, 0]), p_0, R0)
+        if cand is not None and np.degrees(np.abs(cand - q[0]).max()) > 8:
+            q_alt = cand
+            break
+    assert q_alt is not None
+    s2.goto_joints(q_alt, qdot=2.0)
+    s2.hold(0.2)
+    msgs = []
+    P = []
+    orig = s2._send
+    s2._send = lambda qq: (P.append(s2.fk(np.asarray(qq))[1]), orig(qq))
+    assert psm.follow_with_slow_ends(s2, t, q, dict(tol_m=0.015, qdot_max=0.25, qddot_max=0.5), log=msgs.append,
+                                     q_start=s2.q_cmd.copy(), q_goal=q[-1])
+    assert any("TOOL path" in m for m in msgs), msgs
+    assert np.linalg.norm(s2.p - pts[-1]) < 1e-3
+    P = np.array(P)
+    assert max(float(np.min(np.linalg.norm(np.array(pts) - p, axis=1))) for p in P) < 0.004   # the tool stays on the route
+
+
 def test_align_and_grid(tmpdir):
     c = scfg()
     T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
@@ -414,5 +474,6 @@ if __name__ == "__main__":
         test_align_6dof_tilt()
         test_align_smooth_steps()
         test_estop()
+        test_replay_slow_ends()
         test_align_and_grid(tmp)
     print("all nero checks passed")

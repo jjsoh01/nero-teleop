@@ -214,13 +214,15 @@ def rail_at_samples(rec):
     return pos
 
 
-def trim_path_to_start(rec, q_now, min_skip_rad=0.05, rail_now=None):
+def trim_path_to_start(rec, q_now, min_skip_rad=0.05, rail_now=None, fk=None, branch_rad=0.0873):
     """Start a recorded drive at the sample closest to where the arm IS. After w at the mid point the
     arm stands in the middle of pick → place; replaying the whole (reversed) route would first drive
     back to the place hover. Returns (rec, skipped_s): untouched when the nearest sample is the first
     one or the start is already within min_skip_rad.
     rail_now: only samples taken with the rail where it is now count (2026-12-11: the arm at pick_34 on
-    SW1 looked like the place_27 end on SW4 in joints, and the replay skipped the whole route)."""
+    SW1 looked like the place_27 end on SW4 in joints, and the replay skipped the whole route).
+    fk(q) -> (R, p): when no sample is within branch_rad of the arm in joints (the arm holds the TCP with
+    another elbow than the recording, 7-DoF), the nearest sample is picked by TCP position instead."""
     q = np.asarray(rec["q"], float)
     q_now = np.asarray(q_now, float)
     if len(q) < 3 or float(np.abs(q[0] - q_now).max()) < min_skip_rad:
@@ -233,6 +235,10 @@ def trim_path_to_start(rec, q_now, min_skip_rad=0.05, rail_now=None):
             return rec, 0.0                                      # rail elsewhere: play it all (rail first)
         err = np.where(ok, err, np.inf)
     k = int(np.argmin(err))
+    if fk is not None and float(err[k]) > branch_rad:
+        p_now = fk(q_now)[1]
+        d = np.array([np.linalg.norm(fk(qi)[1] - p_now) if np.isfinite(e) else np.inf for qi, e in zip(q, err)])
+        k = int(np.argmin(d))
     if k == 0:
         return rec, 0.0
     out = dict(rec)

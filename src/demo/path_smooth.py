@@ -206,3 +206,230 @@ def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smo
     info = dict(waypoints=int(len(dense)), max_dev_mm=dev * 1e3, duration_s=float(t_new[-1]),
                 raw_duration_s=float(t[-1] - t[0]), raw_points=int(n), sigma_deg=sigma_deg)
     return t_new, q_new, info
+
+
+# ---- slow ends: leaving / entering a rack (2026-12-18) -------------------------------------
+# The smoothed time law above only knows joint speed / accel caps, so the first centimetres of a
+# drive that starts inside a rack (pull-out after the grip) ran at up to ~57 mm/s and the Gaussian
+# smoothing already turned sideways before the part was out (pick_30 → place_2: 5 mm off at 27 mm).
+# Near the ends the recorded path is replayed AS DRIVEN (no smoothing) under a TCP speed cap.
+
+def retime_cartesian(q, fk, v_max=0.015, a_max=0.05, dt=0.01, rot_m_per_rad=0.03):
+    """The recorded joint path q (pauses dropped) on a trapezoidal profile along its TCP arc length:
+    TCP speed <= v_max [m/s], accel <= a_max. Pure wrist turns count rot_m_per_rad metres per rad of
+    joint travel so they are paced too. → (t, q_t)."""
+    q = np.asarray(q, float)
+    keep = [0]
+    for i in range(1, len(q)):
+        if np.abs(q[i] - q[keep[-1]]).max() > 1e-4:
+            keep.append(i)
+    qk = q[keep]
+    if len(qk) < 2:
+        return np.array([0.0, dt]), np.vstack([q[0], q[-1]])
+    p = np.array([fk(x)[1] for x in qk])
+    ds = np.linalg.norm(np.diff(p, axis=0), axis=1) + rot_m_per_rad * np.abs(np.diff(qk, axis=0)).max(axis=1)
+    s = np.concatenate([[0.0], np.cumsum(ds)])
+    t, s_t = _trapezoid(float(s[-1]), v_max, a_max, dt)
+    q_t = np.column_stack([np.interp(s_t, s, qk[:, j]) for j in range(qk.shape[1])])
+    q_t[0], q_t[-1] = q[0], q[-1]
+    return t, q_t
+
+
+def split_slow_ends(q, fk, zone_m, slow_start=True, slow_end=True):
+    """Indices (a, b) of a recorded segment: q[:a+1] lies within zone_m (straight-line TCP distance)
+    of its start and q[b:] within zone_m of its end — the parts to replay slowly. a >= b means
+    the whole segment is slow. zone_m <= 0 → (0, len-1) (nothing slow)."""
+    q = np.asarray(q, float)
+    n = len(q)
+    a, b = 0, n - 1
+    if zone_m <= 0 or n < 2:
+        return a, b
+    p = np.array([fk(x)[1] for x in q])
+    if slow_start:
+        far = np.nonzero(np.linalg.norm(p - p[0], axis=1) >= zone_m)[0]
+        a = int(far[0]) if len(far) else n - 1
+    if slow_end:
+        far = np.nonzero(np.linalg.norm(p - p[-1], axis=1) >= zone_m)[0]
+        b = int(far[-1]) if len(far) else 0
+    return a, b
+
+
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def fit_ends(q, fk, zone_m, q_start=None, q_goal=None, max_deg=5.0, log=print, tag="[path]"):
+    """Encoder drift (2026-12-18): a drive recorded days ago ends where the station WAS in joint space;
+    after H re-taught the station (and the arm now stands where it really is) the drive's ends are a few
+    degrees off — the replay went to the old pose (almost on the floor) and the tag alignment climbed back.
+    Shift the first zone_m of the path by (q_start - q[0]) fading out, and the last zone_m by (q_goal - q[-1])
+    fading in (smoothstep over the TCP distance from that end), so the drive leaves from where the arm is and
+    ends exactly on the station; the shape near the rack is kept (a joint offset is what drift is).
+    A shift above max_deg (any joint) is not applied (wrong station / not drift) — logged. → q'."""
+    q = np.asarray(q, float).copy()
+    if zone_m <= 0 or len(q) < 2 or (q_start is None and q_goal is None):
+        return q
+    p = np.array([fk(x)[1] for x in q])
+    ws = 1.0 - _smoothstep(np.linalg.norm(p - p[0], axis=1) / zone_m)
+    we = 1.0 - _smoothstep(np.linalg.norm(p - p[-1], axis=1) / zone_m)
+    if ws[-1] > 0 or we[0] > 0:                      # the whole stretch is inside both zones: blend along it
+        L = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+        f = L / max(L[-1], 1e-9)
+        ws, we = 1.0 - f, f
+    out = q.copy()
+    for name, qq, q_ref, w in (("start", q_start, q[0], ws), ("end", q_goal, q[-1], we)):
+        if qq is None:
+            continue
+        d = np.asarray(qq, float) - q_ref
+        dmax = float(np.degrees(np.abs(d).max()))
+        if dmax < 0.05:
+            continue
+        if dmax > max_deg:
+            log(f"{tag}   drive {name} is {dmax:.1f} deg (joint) from the {'arm' if name == 'start' else 'station'} — "
+                f"NOT fitted (> {max_deg:.0f} deg: wrong station / not encoder drift?)")
+            continue
+        out += w[:, None] * d[None, :]
+        dp = (fk(qq)[1] - p[0 if name == "start" else -1]) * 1e3
+        log(f"{tag}   drive {name} fitted to the {'arm' if name == 'start' else 're-taught station'}: "
+            f"{dmax:.2f} deg max joint, {np.linalg.norm(dp):.1f} mm, faded over {zone_m*1e3:.0f} mm")
+    return out
+
+
+def _exp_rot(rv):
+    th = float(np.linalg.norm(rv))
+    if th < 1e-12:
+        return np.eye(3)
+    k = np.asarray(rv, float) / th
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + math.sin(th) * K + (1 - math.cos(th)) * K @ K
+
+
+def _log_rot(R):
+    c = max(-1.0, min(1.0, (np.trace(R) - 1.0) / 2.0))
+    th = math.acos(c)
+    if th < 1e-9:
+        return np.zeros(3)
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2.0 * math.sin(th))
+    return w * th
+
+
+def other_elbow(streamer, q0, max_deg=5.0, near_m=0.03, near_deg=10.0):
+    """True when the arm holds the tool where the recording starts (within near_m / near_deg) but with
+    another elbow (joints > max_deg apart, 7-DoF). An arm that is simply elsewhere is not this case
+    (the joint replay moves it to the start first, as before)."""
+    if math.degrees(float(np.abs(np.asarray(streamer.q_cmd, float) - np.asarray(q0, float)).max())) <= max_deg:
+        return False
+    R0, p0 = streamer.fk(np.asarray(q0, float))
+    return (float(np.linalg.norm(np.asarray(streamer.p) - p0)) < near_m
+            and math.degrees(float(np.linalg.norm(_log_rot(np.asarray(streamer.R) @ R0.T)))) < near_deg)
+
+
+def pose_warp(fk, q, streamer, zone_m, fit_start, q_goal, max_mm=30.0, max_deg=5.0, log=print, tag="[path]"):
+    """Tool-path version of fit_ends: shift the recorded TCP poses near the start onto the arm's TCP and
+    near the end onto the station's pose (fk(q_goal)), faded over zone_m. → warp(p, R) or None."""
+    R0, P0 = fk(q[0])
+    R1, P1 = fk(q[-1])
+    zone = min(zone_m, max(0.5 * float(np.linalg.norm(P1 - P0)), 1e-3))
+    fits = []
+    for name, use, Rr, Pr, Rt, Pt in (("start", fit_start, R0, P0, streamer.R, streamer.p),
+                                      ("end", q_goal is not None, R1, P1, *(fk(q_goal) if q_goal is not None else (None, None)))):
+        if not use:
+            continue
+        dp, rv = np.asarray(Pt) - Pr, _log_rot(np.asarray(Rt) @ Rr.T)
+        mm, deg = float(np.linalg.norm(dp)) * 1e3, math.degrees(float(np.linalg.norm(rv)))
+        if mm > max_mm or deg > max_deg:
+            log(f"{tag}   tool path {name} is {mm:.0f} mm / {deg:.1f} deg from the {'arm' if name == 'start' else 'station'} "
+                f"— NOT fitted (> {max_mm:.0f} mm / {max_deg:.0f} deg)")
+            if name == "start":
+                return False
+            continue
+        if mm > 0.05 or deg > 0.05:
+            log(f"{tag}   tool path {name} fitted to the {'arm' if name == 'start' else 're-taught station'}: "
+                f"{mm:.1f} mm / {deg:.2f} deg, faded over {zone*1e3:.0f} mm")
+            fits.append((Pr, dp, rv))
+    if not fits:
+        return None
+
+    def warp(p, R):
+        ws = [1.0 - float(_smoothstep(np.linalg.norm(p - Pr) / zone)) for Pr, _, _ in fits]   # on the recorded pose
+        for w, (_, dp, rv) in zip(ws, fits):
+            if w > 0:
+                p, R = p + w * dp, _exp_rot(w * rv) @ R
+        return p, R
+    return warp
+
+
+def follow_raw(streamer, t, q, rot_corr=None, log=print, tag="[path]", max_deg=5.0):
+    """A stretch replayed at the recorded pace (the rail is moving the arm meanwhile): joints as taught,
+    or the tool path with the arm's own elbow when that differs from the recording. → ok."""
+    if other_elbow(streamer, q[0], max_deg):
+        return streamer.follow_pose_path(q, t, rot_corr=rot_corr, log=log)
+    return streamer.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=log, rot_corr=rot_corr)[0]
+
+
+def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, a_slow=0.05,
+                          slow_start=True, slow_end=True, rot_corr=None, log=print, tag="[path]",
+                          q_start=None, q_goal=None, fit_max_deg=5.0):
+    """Replay one arm-only stretch of a recorded drive: the first / last zone_m (TCP distance from the
+    stretch's start / end) as driven at <= v_slow, the middle smoothed (smooth_path(**smooth_kw)).
+    q_start / q_goal (given only for the drive's first / last stretch, None = no fitting): fit those ends
+    onto the arm / the (re-taught) station — encoder drift. zone_m <= 0 = smoothed throughout.
+    Elbow (7-DoF, 2026-12-18): when the arm holds the tool with another elbow than the recording (a station
+    re-taught after the puck's null-space drift moved the elbow; pick_31: 35 deg, not reachable by turning
+    the elbow alone), the joints are NOT replayed (that swung the arm through the rack) — the recorded TOOL
+    path is followed with the arm's own elbow instead (streamer.follow_pose_path), same timing. → ok."""
+    t = np.asarray(t, float)
+    q = np.asarray(q, float)
+    fk = streamer.fk
+    qdot = float(smooth_kw.get("qdot_max", 1.0))
+    a, b = split_slow_ends(q, fk, zone_m, slow_start, slow_end)
+    tool_mode = hasattr(streamer, "follow_pose_path") and other_elbow(streamer, q[0], fit_max_deg)
+    warp = None
+    if tool_mode:
+        d0 = math.degrees(float(np.abs(streamer.q_cmd - q[0]).max()))
+        log(f"{tag}   the arm's elbow is {d0:.0f} deg (joint) off the recording — following your recorded TOOL path "
+            "with the elbow as it is (no joint swing)")
+        warp = pose_warp(fk, q, streamer, zone_m if zone_m > 0 else 0.05, slow_start and q_start is not None,
+                         q_goal if slow_end else None, max_deg=fit_max_deg, log=log, tag=tag)
+        if warp is False:
+            log(f"{tag}   NOT replaying: the tool is not where the drive starts — go to the station first (digit key / b)")
+            return False
+    else:
+        if slow_end and q_goal is not None and zone_m > 0 and hasattr(streamer, "ik_near"):
+            # the station's pose solved from the drive's own end: only the drift is left, whatever elbow H used
+            R_g, p_g = fk(q_goal)
+            q_g = streamer.ik_near(q[-1], p_g, R_g)
+            if q_g is not None:
+                q_goal = q_g
+        q = fit_ends(q, fk, zone_m, q_start if slow_start else None, q_goal if slow_end else None,
+                     max_deg=fit_max_deg, log=log, tag=tag)
+
+    def run(q_p, t_p, qdot_cap, in_rack=False):
+        if tool_mode:
+            # inside the rack zone the elbow stays as it is (no sweep next to the rack); outside it is pulled
+            # back toward the recorded posture
+            return streamer.follow_pose_path(q_p, t_p, warp=warp, rot_corr=rot_corr, log=log,
+                                             ns_rate=None if in_rack else 0.3)
+        return streamer.follow_joint_path(q_p, t_p, speedup=1.0, qdot_max=qdot_cap, log=log, rot_corr=rot_corr)[0]
+
+    if zone_m > 0 and a >= b:
+        parts = [("slow", 0, len(q) - 1)]
+    else:
+        parts = ([("slow", 0, a)] if a > 0 else []) + [("smooth", a, b)] + ([("slow", b, len(q) - 1)] if b < len(q) - 1 else [])
+    for kind, i, j in parts:
+        if j <= i:
+            continue
+        if kind == "slow":
+            t_s, q_s = retime_cartesian(q[i:j + 1], fk, v_max=v_slow, a_max=a_slow, dt=streamer.dt)
+            log(f"{tag}   {'leaving' if i == 0 else 'entering'} slowly: {zone_m*1e3:.0f} mm as driven, "
+                f"<= {v_slow*1e3:.0f} mm/s ({t_s[-1]:.1f} s)")
+            ok = run(q_s, t_s, 1.0, in_rack=True)
+        else:
+            t_r, q_r, info = smooth_path(t[i:j + 1], q[i:j + 1], fk, dt=streamer.dt, **smooth_kw)
+            log(f"{tag}   smoothed: {info['waypoints']} waypoints, {info['duration_s']:.1f} s "
+                f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path")
+            ok = run(q_r, t_r, qdot * 1.05)
+        if not ok:
+            return False
+    return True

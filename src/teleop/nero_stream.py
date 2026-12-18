@@ -457,6 +457,57 @@ class NeroStreamer:
             time.sleep(self.dt)
         return float(np.abs(self.q_meas - self.q_cmd).max())
 
+    def ik_near(self, q_seed, p, R):
+        """IK for the TCP pose (p, R) started from q_seed (keeps q_seed's elbow / redundancy).
+        → q, or None if it does not converge."""
+        cfg = self.cfg
+        q, pe, ae = self.model.ik(np.asarray(q_seed, float), np.asarray(p, float), orthonormalize(np.asarray(R, float)),
+                                  self.R_t, self.t_t, iters=max(cfg.ik_iters, 60), pos_tol=cfg.pos_tol * 0.5,
+                                  ang_tol=cfg.ang_tol * 0.5, k_ns=0.0, up=self.up)
+        if pe > cfg.pos_tol or ae > cfg.ang_tol or np.any(q < self.lo) or np.any(q > self.hi):
+            return None
+        return q
+
+    def follow_pose_path(self, q_path, t_path, warp=None, rot_corr=None, abort=None, log=None, ns_rate=0.3):
+        """Follow the TOOL path of a recorded joint trajectory with the arm's CURRENT elbow (7-DoF): at
+        every cycle the recorded joints (interpolated in time) give a TCP pose through the FK, warp(p, R)
+        may shift it (end fitting), rot_corr(R, p, dt) may tilt it (IMU), and track() solves it from
+        where the arm is — like driving that route with the puck. Used when the arm holds the tool with
+        another elbow than the recording (a joint replay would first swing the arm across). The
+        streamer's own R_filter is off meanwhile (rot_corr is the one orientation filter here).
+        ns_rate: meanwhile the null space pulls the elbow toward the RECORDED joints at this rate [rad/s];
+        None = leave the redundancy alone (the usual slow drift only) — used inside the rack zone
+        (the redundancy can change branch while the tool moves, not while it stands), so the arm's body
+        comes back to the taught posture along the way. → ok."""
+        q_path = np.asarray(q_path, float)
+        t_path = np.asarray(t_path, float) - float(t_path[0])
+        T = max(float(t_path[-1]), self.dt)
+        saved, self.R_filter = self.R_filter, None
+        saved_pref, saved_ns = self.q_pref.copy(), self.cfg.ns_rate
+        if ns_rate is not None:
+            self.cfg.ns_rate = max(saved_ns, ns_rate)
+
+        def fn(s):
+            t = s * t_path[-1]
+            q = np.array([np.interp(t, t_path, q_path[:, j]) for j in range(q_path.shape[1])])
+            if ns_rate is not None:
+                self.q_pref = np.clip(q, self.lo, self.hi)
+            R, p = self.fk(q)
+            if warp is not None:
+                p, R = warp(p, R)
+            if rot_corr is not None:
+                R = rot_corr(R, p, self.dt)
+            return self.track(p, R)
+
+        try:
+            ok = self._loop(T, fn, abort)
+        finally:
+            self.R_filter = saved
+            self.q_pref, self.cfg.ns_rate = saved_pref, saved_ns
+        if not ok and log:
+            log(f"[path] tool-path replay stopped: {self.last_reject}")
+        return ok
+
     def estop_active(self):
         """Streaming thread: True while the E-stop is latched. The first call after it was set
         freezes the command at the MEASURED joints (where the arm is now, not where the move was
