@@ -339,6 +339,31 @@ def test_align_smooth_steps():
     assert still and t_s < 1.0, (t_s, still)
 
 
+def test_estop():
+    """Panel E-stop (2026-12-18): set from another thread in the middle of a slow line, the move stops
+    within a cycle or two, the command is frozen at the measured joints, everything refuses until
+    estop_release(), then moves work again from there."""
+    import threading
+    robot = FakeRobot(q_at(P0), lag=0.05, joint_offset=OFFSET)
+    s = NeroStreamer(robot, scfg(), model=MODEL)
+    s.hold(0.3)
+    p0 = s.p.copy()
+    threading.Timer(0.4, s.estop.set).start()
+    t0 = time.perf_counter()
+    ok = s.move_line(p0 + np.array([0.0, 0.10, 0.0]), s.R, v=0.05)     # ~3.8 s if not stopped
+    dt = time.perf_counter() - t0
+    assert not ok and s.last_reject == "E-STOP" and dt < 0.6, (ok, s.last_reject, dt)
+    assert np.abs(s.q_cmd - s.q_meas).max() < 0.02           # held where it IS (measured), not at the goal
+    q_hold = s.q_cmd.copy()
+    assert not s.track(s.p + np.array([0.01, 0, 0]), s.R)       # puck refused
+    assert not s.move_tool([0.0, 0.0, 0.01])                     # automatic moves refused
+    s.hold(0.2)
+    assert np.allclose(s.q_cmd, q_hold)
+    s.estop_release()
+    assert s.move_tool([0.0, 0.0, 0.005], v=0.05), s.last_reject
+    print(f"ESTOP stopped after {dt:.2f} s ({np.linalg.norm(s.p - p0)*1e3:.0f} mm of 100), released and moving again")
+
+
 def test_align_and_grid(tmpdir):
     c = scfg()
     T_tag = make_T(np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]]), [0.0, 0.0, 0.12])
@@ -388,5 +413,6 @@ if __name__ == "__main__":
         test_level_checkpoint(tmp)
         test_align_6dof_tilt()
         test_align_smooth_steps()
+        test_estop()
         test_align_and_grid(tmp)
     print("all nero checks passed")

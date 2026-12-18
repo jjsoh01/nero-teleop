@@ -12,7 +12,9 @@ What it does
     and the log come back.
 
 Manual control never depends on this panel: the puck and the terminal keys keep working. The panel
-cannot interrupt an automatic move (go to a station, d, u, wizards); the arm's E-stop can.
+cannot start anything during an automatic move (go to a station, d, u, wizards), but its red
+"팔 비상정지" button / Esc (urgent "arm_stop", 2026-12-18) aborts one: the arm holds where it is, the rail
+stops, puck and keys stay locked until "해제" (urgent "arm_release") or the terminal key E.
 The page is served on 127.0.0.1 only.
 """
 from __future__ import annotations

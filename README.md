@@ -284,6 +284,7 @@ python src/teleop/spacemouse_teleop.py --sim --free                 # Isaac Sim 
 | btn1 / `l` | LOCK (roll/pitch 0, yaw only) ↔ FREE (6 DoF) |
 | SPACE / `S` / `q` | hold / resync target to the arm / quit |
 | `s` (또는 `X`) | 레일 정지 |
+| `E` | 패널 **팔 비상정지** 해제 (패널 "해제" 버튼과 같음) |
 | `p` | save point → `src/data/waypoints/sm_*.json` (nero_cli format) |
 | `t` | save **station** → `src/data/stations/st_NN.json` (pose + tag snapshot if seen) |
 | `a` | set the last station's **approach** = current pose (drive to the grasp pose first) |
@@ -479,7 +480,8 @@ cd ~/nero-teleop && ~/venv/bin/python tools/gui_pc.py      # 데스크톱에서.
 - 위 칸에서 옵션(카메라·그리퍼 힘·레일·IMU 모드·hover mm·추가 옵션) 고르고 **텔레옵 시작 → 비전 시작 → 레일 연결 시작**. 텔레옵은 ssh로 Jetson에서 `nohup`으로 뜨고(`--control-listen 192.168.50.2:5812` 자동 추가), 출력은 Jetson `src/data/logs/gui_teleop.out`. 패널을 닫아도 텔레옵은 계속 돈다 → "텔레옵 종료" 버튼(`q`)으로 끈다. vision_pc / rail_pc 는 패널 프로세스의 자식이라 패널을 끄면 같이 꺼진다(레일은 정지).
 - 스테이션 버튼 옆 ✎ = 버튼 이름(데스크톱 `~/.config/nero-teleop/gui_labels.json`, 표시용), 🗑 = 삭제: 확인 후 Jetson에서 그 스테이션 + 그 이름이 들어간 경로(`path_*`)·레시피를 `deleted_<시각>/` 폴더로 옮긴다(영구 삭제 아님, 되돌리려면 파일을 다시 옮김). 그 스테이션에서 녹화 중이면 거부.
 - 버튼은 터미널 키와 똑같은 키를 보낸다(버튼에 키 표시). 스테이션 목록은 저장된 `pick_*`/`place_*` 에서 자동으로 생김 → 누르면 그 태그로 이동+정렬. 레일 SW1~4 버튼은 `x1`~`x4`, **▲ u / ▼ d** 는 센서를 안 보는 짧은 시간 이동(0.5~5 s, 끝 센서를 넘어갔을 때 되돌리기용, 경로 녹화 중엔 거부, 이후 위치 모름), **■ 레일 정지**는 팔이 자동으로 움직이는 중에도 바로 전달된다.
-- 팔이 자동으로 움직이는 동안(스테이션 이동·`d`·`u`·위저드)은 버튼이 잠기고, 그 사이 도착한 클릭은 나중에 실행되지 않고 버려진다(로그에 `ignored`). 패널은 자동 동작을 멈추지 못한다 — 급하면 팔 E-stop.
+- 팔이 자동으로 움직이는 동안(스테이션 이동·`d`·`u`·위저드)은 버튼이 잠기고, 그 사이 도착한 클릭은 나중에 실행되지 않고 버려진다(로그에 `ignored`). 
+- **■ 팔 비상정지 (Esc)** (2026-12-18, 팔에 하드웨어 비상정지 버튼이 없어서): 헤더의 빨간 버튼이나 패널 페이지에서 `Esc`. 레일 정지처럼 자동 동작 중에도 바로 전달돼서, 경로 재생·스테이션 이동·태그 정렬·`d`·`u`·위저드를 한 주기(10 ms) 안에 끊고 팔을 **그 순간 실제 관절 위치**에 세움(가던 목표가 아니라). 레일도 정지. 걸려 있는 동안 퍽·버튼·키(`s`/`X`/`q`/`E` 빼고)·레일 명령 전부 무시, 패널 위에 빨간 띠. 풀기: 띠의 **해제**(확인 창) 또는 Jetson 터미널 `E` → 목표가 지금 자세로 다시 잡히고 퍽부터 다시 됨(끊긴 자동 동작은 다시 시작 안 함). 소프트웨어 정지라 Jetson·CAN·패널 링크가 살아 있어야 함 — 링크가 끊기면 안 먹힘(패널 위 "패널 연결" 점 확인), 전원 차단을 대신하지 못함.
 - 퍽과 Jetson 터미널 키는 패널과 상관없이 그대로 동작. 링크가 끊겨도 팔은 영향 없음.
 - 터미널로 직접 띄운 텔레옵에 패널을 붙이려면 `--control-listen 192.168.50.2:5812` 를 붙여 실행(접속은 `--vision-peer`/`--control-peer` IP만).
 - ssh 비밀번호 없이 접속돼야 함(`ssh-copy-id 192.168.50.2`). `can0`이 내려가 있으면 start.sh 의 sudo가 비밀번호를 못 받으니 그땐 Jetson 터미널에서 한 번 `bash tools/start.sh` 로 올린다.

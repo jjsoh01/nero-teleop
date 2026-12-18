@@ -55,6 +55,10 @@
   .mono { font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
   .hud { font:12px ui-monospace, monospace; color:var(--dim); margin-top:8px; word-break:break-word; }
   #busy { display:none; padding:8px 16px; background:#4d3b0a; color:#ffd479; font-weight:600; }
+  button.estop { background:#c0182b; border:2px solid #ff6b6b; color:#fff; font-weight:800; font-size:16px; padding:8px 18px; }
+  button.estop:hover:not(:disabled) { background:#e01e33; }
+  #estopbar { display:none; padding:10px 16px; background:#7a0f1a; color:#fff; font-weight:700; align-items:center; gap:12px; }
+  #estopbar button { background:#2d333b; color:#fff; font-weight:700; }
   #log { height:260px; overflow:auto; font:12px/1.35 ui-monospace, monospace; background:#0f1114; border-radius:6px; padding:8px; white-space:pre-wrap; }
   #log .gui { color:var(--acc); } #log .vision { color:#a5d6ff; } #log .rail { color:#d2a8ff; } #log .jetson { color:#ffa657; }
   #log .err { color:var(--bad); }
@@ -82,8 +86,11 @@
   <span class="pill"><span class="dot" id="d-rail"></span>레일 PC</span>
   <span class="pill"><span class="dot" id="d-puck"></span>퍽</span>
   <span style="flex:1"></span>
+  <button class="estop" id="armstop" title="자동 동작(경로 재생·스테이션 이동·d·u) 중에도 바로 전달: 팔은 그 자리에 멈추고 레일도 정지. 키보드 Esc 도 같음">■ 팔 비상정지 (Esc)</button>
   <button class="stop" id="railstop" title="자동 동작 중에도 바로 전달됨">■ 레일 정지</button>
 </header>
+<div id="estopbar">⛔ 팔 비상정지 걸림 — 자동 동작 취소, 팔은 그 자리에 정지, 레일 정지. 퍽·버튼 잠김.
+  <button id="armrelease">해제</button></div>
 <div id="busy"></div>
 
 <div id="split">
@@ -291,6 +298,14 @@ document.querySelectorAll("[data-rail]").forEach(b => b.addEventListener("click"
 document.querySelectorAll("[data-jog]").forEach(b => b.addEventListener("click",
   () => post("/api/cmd", {cmd: "rail_jog", dir: b.dataset.jog, s: parseFloat($("jog-s").value)})));
 ["railstop", "railstop2"].forEach(id => $(id).addEventListener("click", () => post("/api/urgent", {what: "rail_stop"})));
+// software E-stop (the arm has no hardware button): urgent = handled on the Jetson's link thread at once,
+// even during an automatic move; Esc anywhere on the page does the same
+const armStop = () => post("/api/urgent", {what: "arm_stop"});
+$("armstop").addEventListener("click", armStop);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); armStop(); } }, true);
+$("armrelease").addEventListener("click", () => {
+  if (confirm("비상정지를 해제할까? 팔 주변이 안전한지 먼저 확인 (자동 동작은 다시 시작하지 않음)")) post("/api/urgent", {what: "arm_release"});
+});
 
 const OPT_IDS = ["camera", "xl430", "force", "rail", "imu", "hover", "extra"];
 function loadOpts() {
@@ -328,9 +343,11 @@ function render() {
   const live = !!(state.control && st && !st.gone);
   const busy = live && st.busy;
   dot("d-puck", live ? st.puck : null);
-  $("busy").style.display = busy ? "block" : "none";
-  $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지는 바로 됨). 급하면 팔 E-stop.` : "";
-  document.querySelectorAll("[data-k],[data-rail],[data-jog]").forEach(b => b.disabled = !live || busy);
+  const estop = live && !!st.estop;
+  $("estopbar").style.display = estop ? "flex" : "none";
+  $("busy").style.display = busy && !estop ? "block" : "none";
+  $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지·팔 비상정지는 바로 됨). 위험하면 ■ 팔 비상정지 / Esc.` : "";
+  document.querySelectorAll("[data-k],[data-rail],[data-jog]").forEach(b => b.disabled = !live || busy || estop);
   $("railstop").disabled = $("railstop2").disabled = !live || !(st && st.rail);
   document.querySelectorAll("[data-rail],[data-jog]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
   if (!live) {

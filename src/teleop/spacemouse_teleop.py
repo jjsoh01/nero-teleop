@@ -387,6 +387,7 @@ class SpaceMouseTeleop:
         self.rail = None                          # rail_remote.RailRemote / RailLocal (--rail-listen / --rail-port)
         self._rail_armed_t = 0.0                  # x pressed: the next 1..4 within 3 s moves the rail
         self.control = None                       # control_link.ControlServer (--control-listen, tools/gui_pc.py)
+        self._estop_release_req = False           # set by the panel link thread, done by the loop (step)
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
         self._stations_cache, self._stations_t = [], 0.0
@@ -572,6 +573,17 @@ class SpaceMouseTeleop:
             return
         if not self.s.update_measurement(t_now):
             return                                  # resynced this cycle
+        if self._estop_release_req:
+            self._estop_release_req = False
+            if self.s.estop.is_set():
+                self.s.estop_release()
+                self._sync_target(fold=False)
+                print("[teleop] E-STOP released — the puck and the keys work again (target = where the arm is)")
+        if self.s.estop_active():                   # latched: hold still, the puck does nothing
+            self.v[:] = 0.0
+            self._digit_buf = ""
+            self.s.send()
+            return
 
         # puck → desired twist (base frame)
         u = _shape(axes, cfg.deadband, cfg.expo)
@@ -679,7 +691,7 @@ class SpaceMouseTeleop:
         print("[hud] " + "  ".join(self._hud_parts()))
 
     def _hud_parts(self):
-        parts = [f"{'LOCK' if self.locked else 'FREE'}{'/fine' if self.fine else ''}",
+        parts = (["E-STOP (release: E / panel)"] if self.s.estop.is_set() else []) + [f"{'LOCK' if self.locked else 'FREE'}{'/fine' if self.fine else ''}",
                  f"p={np.round(self.p, 3)}", f"yaw={self._yaw_deg():+.1f}"]
         if self.level_ctrl and self.level_ctrl.last_tilt_deg is not None:
             corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
@@ -744,6 +756,7 @@ class SpaceMouseTeleop:
             vision = dict(up=ok, why=why)
         rec = self.path_rec
         return dict(
+            estop=self.s.estop.is_set(),
             busy=busy, busy_what=(self._busy_what or "automatic move") if busy else None,
             mode="LOCK" if self.locked else "FREE", fine=bool(self.fine), hold=bool(self.hold),
             yaw_locked=bool(self.yaw_locked), level_frozen=bool(self.level_frozen),
@@ -766,6 +779,9 @@ class SpaceMouseTeleop:
 
     def _control_cmd(self, msg):
         """Panel commands that are not keys (run on the loop thread, like a key)."""
+        if self.s.estop.is_set() and msg.get("cmd") == "rail_jog":
+            print("[teleop] E-STOP is latched: rail jog ignored — release first")
+            return
         if msg.get("cmd") == "rail_jog":
             self.rail_jog(msg.get("dir"), msg.get("s"))
             return
@@ -791,6 +807,16 @@ class SpaceMouseTeleop:
 
     def control_urgent(self, what):
         """Link thread: actions that must work even while the loop is blocked."""
+        if what == "arm_stop":
+            self.s.estop.set()                    # the streaming thread freezes the arm within one 10 ms cycle
+            if self.rail is not None:
+                self.rail.stop()                  # the arm rides on the rail: a replay may be moving it
+            print("[teleop] ARM E-STOP (button panel): automatic move aborted, arm held where it is"
+                  + (", rail stopped" if self.rail is not None else "") + " — puck / keys locked until released")
+            return
+        if what == "arm_release":
+            self._estop_release_req = True        # done by the loop thread (it owns the streamer target)
+            return
         if what == "rail_stop":
             if self.rail is None:
                 print("[teleop] no rail to stop")
@@ -873,6 +899,9 @@ class SpaceMouseTeleop:
             k = self.control.poll()
         if not k:
             return
+        if self.s.estop.is_set() and k not in ("E", "s", "X", "q"):
+            print(f"[teleop] E-STOP is latched: {k!r} ignored — release first (panel button, or key E)")
+            return
         actions = {"l": self.toggle_lock, "S": self.resync, "p": self.save_point,
                    "t": self.save_station, "a": self.set_approach,
                    "r": lambda: self.toggle_record("path"), "e": lambda: self.toggle_record("episode"),
@@ -882,7 +911,8 @@ class SpaceMouseTeleop:
                    "H": lambda: self.teach_hover(pose_only=True),
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True),
-                   "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop}
+                   "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop,
+                   "E": self.estop_release_key}
         if self._rail_armed_t and k != "x":
             armed, self._rail_armed_t = time.monotonic() - self._rail_armed_t < 3.0, 0.0
             if armed and k in "0123456789":
@@ -989,6 +1019,13 @@ class SpaceMouseTeleop:
         print(f"[teleop] rail jog {'up (u)' if d == 'u' else 'down (d)'} {secs:g} s: {msg}"
               + ("  — position unknown afterwards unless it stops on a sensor; s = stop" if job else ""))
 
+    def estop_release_key(self):
+        """E: release the software E-stop (same as the panel's release button)."""
+        if not self.s.estop.is_set():
+            print("[teleop] E: no E-stop latched (the E-stop itself is the panel's red button / Esc there)")
+            return
+        self._estop_release_req = True
+
     def rail_stop(self):
         if self.rail is None:
             return
@@ -1013,6 +1050,9 @@ class SpaceMouseTeleop:
         need = getattr(st, "rail", None)
         if need is None or (self.rail is not None and self.rail.pos == need):
             return True
+        if self.s.estop.is_set():
+            print(f"[teleop] rail to {need} NOT sent: E-STOP is latched")
+            return False
         if self.rail is None:
             print(f"[teleop] {st.name} was taught with the rail at {need} — no rail connected (--rail-listen / --rail-port); not going")
             return False
@@ -2018,7 +2058,7 @@ class SpaceMouseTeleop:
         t0 = next_t = time.perf_counter()
         n = 0
         print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  H re-teach pose only  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
-              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  q quit")
+              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  E release E-stop (panel red button)  q quit")
         try:
             while not self.quit:
                 now = time.perf_counter()

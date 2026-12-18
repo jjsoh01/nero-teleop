@@ -9,6 +9,8 @@ the old one):
                     {"cmd": "rail_jog", "dir": "u"|"d", "s": 1.0}  short timed rail move
                     {"urgent": "rail_stop"} handled at once on the link thread, even while the arm
                                             is busy with an automatic move
+                    {"urgent": "arm_stop"}   software E-stop (same path): the streamer aborts the move
+                                            within one cycle and holds; {"urgent": "arm_release"} unlatches
   teleop → client   {"t": "status", ...}   ~4 Hz snapshot (status_fn), "busy" while the 100 Hz loop
                                             is inside a blocking move
                     {"t": "pose", "q": [...], "qc": [...]}  ~20 Hz joint angles (3D view on the PC)

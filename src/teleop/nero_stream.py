@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -152,6 +153,11 @@ class NeroStreamer:
         self.last_reject = ""
         self._err_since = None
         self.on_resync = None          # callback() after a tracking-fault resync
+        # software E-stop (2026-12-18, the arm has no hardware button): set from ANY thread (panel link);
+        # the streaming thread notices it within one cycle, holds the arm where it IS (measured joints)
+        # and refuses every move until estop_release() — see estop_active()
+        self.estop = threading.Event()
+        self._estop_frozen = False
         # optional orientation filter applied to every target before IK:
         #   R_cmd = R_filter(R_target, v_lin, v_ang, dt)   (IMU leveling plugs in here)
         self.R_filter = None
@@ -267,6 +273,9 @@ class NeroStreamer:
     def track(self, p_new, R_new):
         """Solve, accept or reject, stream. Returns True if the target was taken.
         (p, R) is the target; R_sent is what went to the arm after R_filter."""
+        if self.estop_active():
+            self.send()
+            return False
         p_new = np.asarray(p_new, float)
         R_new = orthonormalize(np.asarray(R_new, float))
         if self.cfg.box_min is not None:
@@ -291,6 +300,9 @@ class NeroStreamer:
 
     def send_joints(self, q):
         """Stream a joint target directly (joint-space moves). Updates p, R."""
+        if self.estop_active():
+            self.send()
+            return
         q = np.clip(np.asarray(q, float), self.lo, self.hi)
         self.q_cmd = q
         self.R, self.p = self.fk(q)
@@ -310,6 +322,9 @@ class NeroStreamer:
         fails = 0
         i = 1
         while i <= n:
+            if self.estop_active():
+                self.send()
+                return False
             if abort is not None and abort():
                 return False
             if fn(i / n):
@@ -434,12 +449,35 @@ class NeroStreamer:
         Returns the final |q_meas - q_cmd|."""
         t_end = time.perf_counter() + seconds
         while time.perf_counter() < t_end:
+            self.estop_active()                      # freezes the command if the E-stop came in meanwhile
             self.send()
             self.update_measurement()
             if np.abs(self.q_meas - self.q_cmd).max() < tol and seconds > 0.1:
                 pass
             time.sleep(self.dt)
         return float(np.abs(self.q_meas - self.q_cmd).max())
+
+    def estop_active(self):
+        """Streaming thread: True while the E-stop is latched. The first call after it was set
+        freezes the command at the MEASURED joints (where the arm is now, not where the move was
+        heading) so the arm brakes and stays; every move primitive and track() then refuse."""
+        if not self.estop.is_set():
+            return False
+        if not self._estop_frozen:
+            self._estop_frozen = True
+            self.q_cmd = np.clip(np.asarray(self.q_meas, float).copy(), self.lo, self.hi)
+            self.R, self.p = self.fk(self.q_cmd)
+            self.R_sent = self.R.copy()
+            self.log("[stream] E-STOP: move aborted, arm held where it is")
+        self.last_reject = "E-STOP"
+        return True
+
+    def estop_release(self):
+        """Streaming thread: unlatch; the target restarts from the measured pose (no jump)."""
+        self.estop.clear()
+        self._estop_frozen = False
+        self.last_reject = ""
+        self.resync()
 
     def settle(self, min_s=0.2, max_s=1.5, still_rad=4e-4, still_s=0.15):
         """Keep streaming the current target until the MEASURED joints stop moving: no joint
@@ -449,6 +487,9 @@ class NeroStreamer:
         t0 = time.perf_counter()
         hist = []                                    # (t, q_meas)
         while True:
+            if self.estop_active():
+                self.send()
+                return time.perf_counter() - t0, False
             self.send()
             self.update_measurement()
             now = time.perf_counter()
