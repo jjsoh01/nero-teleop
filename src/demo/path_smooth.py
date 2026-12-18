@@ -268,6 +268,34 @@ def _smoothstep(x):
     return x * x * (3.0 - 2.0 * x)
 
 
+def _hold_fade(dist, zone_m, span_m):
+    """Weight of an end fit vs the TCP distance from that end: 1 (the whole shift) inside zone_m — the rack
+    zone moves rigidly, so a vertical pull-out stays vertical — then fading to 0 over the next zone_m in free
+    space (2026-12-18: fading inside the zone turned a 13 mm drift into a slanted descent that hit the 24-well
+    rack). Short stretches (span < 4 zone_m) shrink both parts so the two ends never overlap."""
+    hold = min(zone_m, max(span_m, 1e-6) / 4.0)
+    return 1.0 - _smoothstep((np.asarray(dist, float) - hold) / hold)
+
+
+def vertical_tail(q, fk, up, lat_m=0.006, min_m=0.015, drop_m=0.003):
+    """The drive's last part that went straight down onto the station: walking back from the end while the
+    TCP stays within lat_m of the vertical line through the end and keeps rising (drop_m slack).
+    → (k, h): the replay ends at sample k, h [m] above the end, and the rest is a straight vertical line
+    (2026-12-18: the replayed entry into the 24-well rack came down slanted and hit it). None if < min_m."""
+    up = np.asarray(up, float) / np.linalg.norm(up)
+    p = np.array([fk(x)[1] for x in q])
+    d = p - p[-1]
+    h = d @ up
+    lat = np.linalg.norm(d - h[:, None] * up[None, :], axis=1)
+    k, top = len(q) - 1, 0.0
+    for i in range(len(q) - 2, -1, -1):
+        if lat[i] > lat_m or h[i] < top - drop_m:
+            break
+        if h[i] > top:
+            top, k = float(h[i]), i
+    return (k, top) if top >= min_m else None
+
+
 def fit_ends(q, fk, zone_m, q_start=None, q_goal=None, max_deg=5.0, log=print, tag="[path]"):
     """Encoder drift (2026-12-18): a drive recorded days ago ends where the station WAS in joint space;
     after H re-taught the station (and the arm now stands where it really is) the drive's ends are a few
@@ -280,8 +308,8 @@ def fit_ends(q, fk, zone_m, q_start=None, q_goal=None, max_deg=5.0, log=print, t
     if zone_m <= 0 or len(q) < 2 or (q_start is None and q_goal is None):
         return q
     p = np.array([fk(x)[1] for x in q])
-    ws = 1.0 - _smoothstep(np.linalg.norm(p - p[0], axis=1) / zone_m)
-    we = 1.0 - _smoothstep(np.linalg.norm(p - p[-1], axis=1) / zone_m)
+    ws = _hold_fade(np.linalg.norm(p - p[0], axis=1), zone_m, float(np.linalg.norm(p[-1] - p[0])))
+    we = _hold_fade(np.linalg.norm(p - p[-1], axis=1), zone_m, float(np.linalg.norm(p[-1] - p[0])))
     if ws[-1] > 0 or we[0] > 0:                      # the whole stretch is inside both zones: blend along it
         L = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
         f = L / max(L[-1], 1e-9)
@@ -301,7 +329,8 @@ def fit_ends(q, fk, zone_m, q_start=None, q_goal=None, max_deg=5.0, log=print, t
         out += w[:, None] * d[None, :]
         dp = (fk(qq)[1] - p[0 if name == "start" else -1]) * 1e3
         log(f"{tag}   drive {name} fitted to the {'arm' if name == 'start' else 're-taught station'}: "
-            f"{dmax:.2f} deg max joint, {np.linalg.norm(dp):.1f} mm, faded over {zone_m*1e3:.0f} mm")
+            f"{dmax:.2f} deg max joint, {np.linalg.norm(dp):.1f} mm, whole shift in the first {zone_m*1e3:.0f} mm "
+            f"(rack), faded over the next {zone_m*1e3:.0f} mm")
     return out
 
 
@@ -339,7 +368,8 @@ def pose_warp(fk, q, streamer, zone_m, fit_start, q_goal, max_mm=30.0, max_deg=1
     near the end onto the station's pose (fk(q_goal)), faded over zone_m. → warp(p, R) or None."""
     R0, P0 = fk(q[0])
     R1, P1 = fk(q[-1])
-    zone = min(zone_m, max(0.5 * float(np.linalg.norm(P1 - P0)), 1e-3))
+    span = float(np.linalg.norm(P1 - P0))
+    zone = min(zone_m, max(span / 4.0, 1e-3))
     fits = []
     for name, use, Rr, Pr, Rt, Pt in (("start", fit_start, R0, P0, streamer.R, streamer.p),
                                       ("end", q_goal is not None, R1, P1, *(fk(q_goal) if q_goal is not None else (None, None)))):
@@ -355,13 +385,13 @@ def pose_warp(fk, q, streamer, zone_m, fit_start, q_goal, max_mm=30.0, max_deg=1
             continue
         if mm > 0.05 or deg > 0.05:
             log(f"{tag}   tool path {name} fitted to the {'arm' if name == 'start' else 're-taught station'}: "
-                f"{mm:.1f} mm / {deg:.2f} deg, faded over {zone*1e3:.0f} mm")
+                f"{mm:.1f} mm / {deg:.2f} deg, whole shift in the first {zone*1e3:.0f} mm, faded over the next {zone*1e3:.0f} mm")
             fits.append((Pr, dp, rv))
     if not fits:
         return None
 
     def warp(p, R):
-        ws = [1.0 - float(_smoothstep(np.linalg.norm(p - Pr) / zone)) for Pr, _, _ in fits]   # on the recorded pose
+        ws = [float(_hold_fade(np.linalg.norm(p - Pr), zone, span)) for Pr, _, _ in fits]   # on the recorded pose
         for w, (_, dp, rv) in zip(ws, fits):
             if w > 0:
                 p, R = p + w * dp, _exp_rot(w * rv) @ R

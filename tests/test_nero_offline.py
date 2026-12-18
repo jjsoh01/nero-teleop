@@ -539,6 +539,15 @@ def test_cycle(tmpdir):
     finally:
         stn.list_stations = real
     print("CYCLE  runner: 2 pick & place in order (release = +10 mm); stops where descend fails")
+    # vertical entry: across at 40 mm, then straight down 40 mm (+ 1 mm wobble) → cut at the corner, h = 40 mm
+    import path_smooth as psm  # noqa: WPS433
+    pts = [P0 + np.array([0.0, -0.06 + 0.006 * i, 0.04]) for i in range(11)]
+    pts += [P0 + np.array([0.0005 * (i % 2), 0.0, 0.04 - 0.004 * i]) for i in range(1, 11)]
+    qv = np.array([q_at(x) for x in pts])
+    vt = psm.vertical_tail(qv, fk, np.array([0.0, 0.0, 1.0]))
+    print(f"VERT   straight-down tail from sample {vt[0]} of {len(qv)}, {vt[1]*1e3:.1f} mm")
+    assert vt[0] == 10 and abs(vt[1] - 0.04) < 1e-3, vt
+    assert psm.vertical_tail(qv[:12], fk, np.array([0.0, 0.0, 1.0])) is None
     # u at a --lift-up station: straight world up, nothing else
     s2 = NeroStreamer(FakeRobot(q_at(P0), lag=0.05, fixed_dt=0.01), scfg(), model=MODEL)
     t2 = smt.SpaceMouseTeleop(s2, ScriptedMouse(), smt.TeleopConfig(M=M), keys=None, hud=False)

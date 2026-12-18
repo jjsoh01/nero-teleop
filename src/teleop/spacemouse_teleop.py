@@ -337,6 +337,7 @@ class SpaceMouseTeleop:
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
+        self.vertical_entry = True                # the drive's last straight-down part as an exact vertical line
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
         self.depth_guard = None                   # set in main when the camera worker is present
         self.elbow_joint = 3                      # , . : null-space nudge on this joint (1-based) = elbow swivel
@@ -1719,6 +1720,19 @@ class SpaceMouseTeleop:
             return False
         n_ev = len(rail_path.events(rec))
         eff = self.replay_speed
+        drop_to = None                            # the end: straight vertical line down onto the hover
+        if self.replay_smooth and self.replay_fit and self.vertical_entry:
+            import path_smooth as psm  # noqa: WPS433
+            vt = psm.vertical_tail(rec["q"], self.s.fk, self.s.up)
+            ev_end = max((e["i_d"] for e in rail_path.events(rec)), default=-1)
+            if vt is not None and vt[0] > ev_end and vt[0] >= 1:
+                k, h = vt
+                R_h, p_h = self.s.fk(st_to.q_np)
+                q_top = self.s.ik_near(rec["q"][k], p_h + h * np.asarray(self.s.up, float), R_h)
+                if q_top is not None:
+                    rec = dict(rec, t=np.asarray(rec["t"])[:k + 1], q=np.asarray(rec["q"])[:k + 1])
+                    drop_to = (q_top, p_h, R_h, h)
+                    print(f"[teleop]   entry: the drive ends {h*1e3:.0f} mm right above {st_to.name}, then straight down")
         lev = self._transit_leveler()             # IMU ON while driving between stations, OFF at the station
         if lev is None and not self.transit_level:
             print("[teleop]   IMU leveling during the drive: OFF (--no-transit-level) — joints as recorded")
@@ -1738,7 +1752,7 @@ class SpaceMouseTeleop:
                     zone_m=self.replay_slow_m, v_slow=self.replay_slow_v, slow_start=first, slow_end=last,
                     rot_corr=lev, log=print, tag="[teleop]",
                     q_start=self.s.q_cmd.copy() if (first and self.replay_fit) else None,
-                    q_goal=st_to.q_np if (last and self.replay_fit) else None)
+                    q_goal=(drop_to[0] if drop_to is not None else st_to.q_np) if (last and self.replay_fit) else None)
             else:
                 ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print, rot_corr=lev)
             return ok
@@ -1750,6 +1764,12 @@ class SpaceMouseTeleop:
         self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: {'smoothed' if self.replay_smooth else f'x{self.replay_speed:.0f}'} drive, "
                            f"recorded {rec['t'][-1]:.1f} s" + (f", {n_ev} rail move(s) at the taught points" if n_ev else ""))
         ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=print)
+        if ok and drop_to is not None:
+            import visual_align as va  # noqa: WPS433
+            q_top, p_h, R_h, h = drop_to
+            self.s.hold(0.2)
+            ok = self.s.move_line(p_h, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
+            msg = "" if ok else f"straight entry down onto {st_to.name} rejected"
         if lev is not None:
             corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
             self.level_ctrl.reset()                # the tilt is in the streamed joints now; IMU off from here (camera)
@@ -2458,6 +2478,9 @@ def _parse():
     ap.add_argument("--no-transit-level", action="store_true",
                     help="no IMU leveling while a recorded drive is replayed (the joints as recorded; test for wrist "
                          "nodding: the leveler trims in bursts wherever the drive is slow)")
+    ap.add_argument("--no-vertical-entry", action="store_true",
+                    help="end the drive as recorded (default: its last straight-down part becomes an exact vertical "
+                         "line onto the station — the fitted replay came down slanted into the 24-well rack)")
     ap.add_argument("--replay-no-fit", action="store_true",
                     help="ROLLBACK: do not shift the drive's first / last --replay-slow-mm onto the arm / the re-taught "
                          "station (encoder drift; before 2026-12-18 the drive ended at the old pose)")
@@ -2710,6 +2733,7 @@ def main():
         tele.replay_slow_m, tele.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
         tele.replay_fit = not a.replay_no_fit
         tele.transit_level = not a.no_transit_level
+        tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)
         for item in filter(None, (x.strip() for x in a.lift_up.split(","))):
