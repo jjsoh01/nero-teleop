@@ -13,21 +13,23 @@
   header, #busy { flex:none; }
   #split { flex:1; min-height:0; display:flex; }
   #left { flex:1 1 50%; min-width:0; display:flex; flex-direction:column; }
-  #left > main { flex:1 1 50%; min-height:0; overflow:auto; align-content:start; }
-  #cam { flex:1 1 50%; min-height:0; position:relative; border-top:1px solid var(--line); background:#000; }
+  #left > main { flex:1 1 auto; min-height:0; overflow:auto; align-content:start; }
+  /* right half: wrist camera (RGB | depth) above the 3D view, the left half is all controls (2026-12-19) */
+  #right { flex:1 1 50%; min-width:0; display:flex; flex-direction:column; border-left:1px solid var(--line); }
+  #cam { flex:1 1 45%; min-height:0; position:relative; background:#000; }
   #cam img { width:100%; height:100%; object-fit:contain; display:block; }
   #cam-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); pointer-events:none; }
   #rec { position:absolute; right:8px; top:8px; display:flex; gap:6px; align-items:center; font-size:12px; color:var(--dim); }
   #rec button { padding:4px 10px; font-size:12px; }
   #rec button.on { background:var(--bad); color:#fff; border-color:var(--bad); }
-  #view { flex:1 1 50%; min-width:0; position:relative; border-left:1px solid var(--line); background:#0d0f12; }
+  #view { flex:1 1 55%; min-height:0; min-width:0; position:relative; border-top:1px solid var(--line); background:#0d0f12; }
   #view canvas { width:100%; height:100%; display:block; cursor:grab; }
   #view canvas:active { cursor:grabbing; }
   #view-info { position:absolute; left:12px; top:10px; font:12px ui-monospace, monospace; color:var(--dim); pointer-events:none; white-space:pre; }
   #view-msg { position:absolute; left:0; right:0; top:45%; text-align:center; color:var(--dim); pointer-events:none; }
   #view-help { position:absolute; right:12px; bottom:10px; font-size:11px; color:#5c626c; pointer-events:none; }
   @media (max-width: 1000px) { body { height:auto; overflow:auto; } #split { flex-direction:column; } #left > main { overflow:visible; }
-    #cam { height:50vh; flex:none; } #view { height:60vh; flex:none; border-left:none; } }
+    #right { border-left:none; } #cam { height:50vh; flex:none; } #view { height:60vh; flex:none; } }
   header { display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0 8px 0 0; }
   .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:99px; background:var(--panel); border:1px solid var(--line); font-size:13px; }
@@ -288,14 +290,16 @@
     <div id="log"></div>
   </section>
 </main>
+</div>
+<div id="right">
 <div id="cam"><img id="cam-img" alt=""><div id="cam-msg">손목 카메라 — 비전 시작하면 표시</div>
   <div id="rec" title="RGB | 뎁스 | 3D 를 1920×360 띠 하나로 녹화 (각 640×360, 16:9) → .webm 다운로드. 녹화 중엔 이 탭을 앞에 둘 것"><label><input type="checkbox" id="rec-tc" checked> 시각</label><button id="rec-btn">● 녹화</button></div></div>
-</div>
 <div id="view">
   <canvas id="gl"></canvas>
   <div id="view-info"></div>
   <div id="view-msg">3D…</div>
   <div id="view-help">드래그 회전 · 우클릭/Shift 드래그 이동 · 휠 확대 · 더블클릭 초기화</div>
+</div>
 </div>
 </div>
 <div id="demo">
