@@ -400,7 +400,7 @@ def make_handler(panel):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            if self.path.split("?")[0] in ("/", "/index.html", "/demo"):     # /demo: same page, demo layout
                 with open(PAGE, "rb") as f:
                     data = f.read()
                 self.send_response(200)

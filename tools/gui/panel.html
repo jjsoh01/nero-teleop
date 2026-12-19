@@ -74,6 +74,30 @@
   .st button.del:hover:not(:disabled) { background:#5a1d1d; }
   .group-title { font-size:12px; color:var(--dim); width:100%; margin-top:2px; }
   details summary { cursor:pointer; color:var(--dim); font-size:13px; margin-bottom:8px; }
+  /* ---- demo layout (/demo, 2026-12-19): RGB | depth | 3D big, only the key buttons */
+  #demo { display:none; }
+  body.demo header, body.demo #busy, body.demo #left { display:none !important; }
+  body.demo #split { display:none; }
+  body.demo #demo { display:flex; flex-direction:column; flex:1; min-height:0; }
+  #dbar { flex:none; display:flex; align-items:center; gap:12px; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  #dbar h1 { font-size:18px; margin:0 6px 0 0; }
+  #dbar .grow { flex:1; }
+  #dbar button { min-height:46px; font-size:16px; font-weight:700; padding:8px 18px; }
+  #dbar button.go { background:#1f5130; border-color:var(--ok); }
+  #dbar #d-estop { font-size:18px; padding:8px 24px; }
+  #dstate { font:15px/1.3 system-ui, "Noto Sans KR", sans-serif; color:var(--dim); min-width:200px; }
+  #dstate b { color:var(--text); }
+  #dstate.busy b { color:#ffd479; } #dstate.bad b { color:var(--bad); }
+  #dgrid { flex:1; min-height:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:6px; padding:6px; }
+  .tile { position:relative; background:#000; border-radius:6px; overflow:hidden; display:flex; align-items:center; justify-content:center; min-height:0; }
+  .tile .cap { position:absolute; left:10px; top:8px; font:600 13px system-ui; color:#fff; background:rgba(0,0,0,.45); padding:2px 8px; border-radius:4px; z-index:2; }
+  .tile .crop { position:relative; overflow:hidden; }
+  .tile .crop img { position:absolute; top:0; height:100%; display:block; }
+  .tile .msg { color:var(--dim); position:absolute; }
+  #t-3d { grid-column:2; grid-row:1 / span 2; }
+  #t-3d #view { position:absolute; inset:0; border:none; }
+  body.demo #rec { top:auto; bottom:8px; }
+  body.demo #view-help { display:none; }
   #toast { position:fixed; right:16px; bottom:16px; max-width:480px; background:#3b1a1a; border:1px solid var(--bad); padding:10px 14px; border-radius:8px; display:none; }
 </style>
 </head>
@@ -196,6 +220,7 @@
       <button class="big" data-k="w">④ 중간점 (경로 완성)<kbd>w</kbd></button>
     </div>
     <div class="row">
+      <button data-k="R" title="스테이션은 그대로 두고 경로만 녹화: 출발 스테이션 hover에서 R → 퍽으로 운전(레일 x1~4) → 도착 스테이션 hover 근처(40 mm 안)에서 다시 R">경로만 녹화 (시작/저장)<kbd>R</kbd></button>
       <button data-k="H" title="잡는/놓는 자세에서 누름: 보이는 태그의 기존 pick/place 위치(hover·태그·approach)만 다시 저장, 경로·중간점·레시피는 그대로">위치만 다시 잡기<kbd>H</kbd></button>
       <button data-k="t">스테이션만 저장<kbd>t</kbd></button>
       <button data-k="a">approach = 지금 자세<kbd>a</kbd></button>
@@ -269,14 +294,43 @@
 <div id="view">
   <canvas id="gl"></canvas>
   <div id="view-info"></div>
-  <div id="view-msg">3D 모델 불러오는 중…</div>
+  <div id="view-msg">3D…</div>
   <div id="view-help">드래그 회전 · 우클릭/Shift 드래그 이동 · 휠 확대 · 더블클릭 초기화</div>
 </div>
+</div>
+<div id="demo">
+  <div id="dbar">
+    <h1>Nero</h1>
+    <span class="pill"><span class="dot" id="dd-link"></span>Arm</span>
+    <span class="pill"><span class="dot" id="dd-vision"></span>Camera</span>
+    <span class="pill"><span class="dot" id="dd-rail"></span>Rail</span>
+    <div id="dstate"><b>—</b></div>
+    <span class="grow"></span>
+    <span class="mono" id="d-seq" style="color:var(--dim);font-size:13px"></span>
+    <button class="go" id="d-run" data-cy="1">▶ Start cycle</button>
+    <button id="d-stop" title="Stops after the current pick &amp; place">■ Stop after this</button>
+    <button class="stop" id="d-railstop">■ Rail stop</button>
+    <button class="estop" id="d-estop">■ E-STOP (Esc)</button>
+  </div>
+  <div id="dgrid">
+    <div class="tile" id="t-rgb"><span class="cap">RGB</span><div class="crop"><img alt=""></div><span class="msg">Waiting for the camera…</span></div>
+    <div class="tile" id="t-depth"><span class="cap">Depth</span><div class="crop"><img alt=""></div><span class="msg">Waiting for the camera…</span></div>
+    <div class="tile" id="t-3d"><span class="cap">Simulation</span></div>
+  </div>
 </div>
 <div id="toast"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
+// /demo: the same page with the demo layout (the 3D view and the recorder move into it; all logic shared)
+const DEMO = location.pathname.startsWith("/demo");
+const L = (ko, en) => DEMO ? en : ko;              // the demo page is in English
+if (DEMO) {
+  document.body.classList.add("demo");
+  document.title = "Nero demo";
+  $("t-3d").appendChild($("view"));
+  $("t-3d").appendChild($("rec"));
+}
 let state = {}, st = null;
 
 function toast(msg) {
@@ -390,6 +444,7 @@ function render() {
   $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지·팔 비상정지는 바로 됨). 위험하면 ■ 팔 비상정지 / Esc.` : "";
   document.querySelectorAll("[data-k],[data-rail],[data-jog],[data-cy]").forEach(b => b.disabled = !live || busy || estop);
   $("cy-stop").disabled = !(live && st.cycle);
+  if (DEMO) demoRender(live, busy, estop);
   $("railstop").disabled = $("railstop2").disabled = !live || !(st && st.rail);
   document.querySelectorAll("[data-rail],[data-jog]").forEach(b => { if (live && !busy && !st.rail) b.disabled = true; });
   if (!live) {
@@ -472,6 +527,7 @@ const cam = (() => {
   img.onerror = () => { img.removeAttribute("src"); on = false; msg.textContent = "카메라 영상 기다리는 중… (Jetson 연결·텔레옵 --camera 확인)";
     clearTimeout(retry); retry = setTimeout(() => { if (state.vision) { on = true; start(); } }, 2000); };
   return { update() {
+    if (DEMO) return;                              // the demo tiles open their own streams
     if (state.vision && !on) { on = true; msg.textContent = "카메라 영상 기다리는 중…"; start(); }
     else if (!state.vision && on) { on = false; img.removeAttribute("src"); msg.textContent = "손목 카메라 — 비전 시작하면 표시"; }
   } };
@@ -530,20 +586,20 @@ const rec = (() => {
     if (state.vision && w && h) {
       try {
         if (w / h > 2.5) { cover(src, 0, 0, w / 2, h, 0); cover(src, w / 2, 0, w / 2, h, W); }   // colour | depth
-        else { cover(src, 0, 0, w, h, 0); empty(W, "뎁스 없음 (--stream-no-depth)"); }
+        else { cover(src, 0, 0, w, h, 0); empty(W, L("뎁스 없음 (--stream-no-depth)", "No depth")); }
         camOk = true;
       } catch (e) { /* tainted / not decoded yet */ }
     }
-    if (!camOk) { empty(0, "카메라 없음"); empty(W, "카메라 없음"); }
+    if (!camOk) { empty(0, L("카메라 없음", "No camera")); empty(W, L("카메라 없음", "No camera")); }
     if (gl3d.width && gl3d.height) { ctx.fillStyle = "#0d0f12"; ctx.fillRect(2 * W, 0, W, H); cover(gl3d, 0, 0, gl3d.width, gl3d.height, 2 * W); }
-    else empty(2 * W, "3D 없음");
+    else empty(2 * W, L("3D 없음", "No 3D"));
     if (tc.checked) {
       const d = new Date(), s = `${stamp(d, " ")}.${pad(d.getMilliseconds(), 3)}`;
       ctx.font = "16px ui-monospace, monospace"; const tw = ctx.measureText(s).width;
       ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(6, H - 28, tw + 12, 22);
       ctx.fillStyle = "#fff"; ctx.fillText(s, 12, H - 11);
     }
-    if (mr) { const e = Math.floor((Date.now() - t0) / 1000); btn.textContent = `■ 정지 ${pad(Math.floor(e / 60))}:${pad(e % 60)}`; }
+    if (mr) { const e = Math.floor((Date.now() - t0) / 1000); btn.textContent = `■ ${L("정지", "Stop")} ${pad(Math.floor(e / 60))}:${pad(e % 60)}`; }
   }
   function start() {
     const types = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
@@ -556,7 +612,7 @@ const rec = (() => {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob(chunks, {type: "video/webm"})); a.download = name; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      toast(`녹화 저장: ${name}`);
+      toast(`${L("녹화 저장", "Saved")}: ${name}`);
     };
     pull();
     mr.start(1000);
@@ -568,7 +624,7 @@ const rec = (() => {
     if (abort) { abort.abort(); abort = null; }
     if (latest) { latest.close(); latest = null; }
     if (mr && mr.state !== "inactive") mr.stop();
-    mr = null; btn.classList.remove("on"); btn.textContent = "● 녹화";
+    mr = null; btn.classList.remove("on"); btn.textContent = L("● 녹화", "● Record");
   }
   btn.onclick = () => (mr ? stop() : start());
   document.addEventListener("visibilitychange", () => { if (document.hidden && mr) toast("녹화 중: 탭이 뒤로 가면 프레임이 끊김"); });
@@ -578,7 +634,7 @@ const rec = (() => {
 const view = (() => {
   const cv = $("gl"), msg = $("view-msg"), info = $("view-info");
   const gl = cv.getContext("webgl", {antialias: true, preserveDrawingBuffer: true});   // we redraw only on change
-  if (!gl) { msg.textContent = "이 브라우저는 WebGL 을 못 씀"; return null; }
+  if (!gl) { msg.textContent = L("이 브라우저는 WebGL 을 못 씀", "no WebGL in this browser"); return null; }
   // row-major 4x4 helpers
   const I = () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
   const mul = (a, b) => { const c = new Array(16).fill(0);
@@ -643,7 +699,7 @@ const view = (() => {
     const r = (el.getAttribute("rpy") || "0 0 0").trim().split(/\s+/).map(Number); return fromRt(rpyR(r[0], r[1], r[2]), xyz); };
   async function load() {
     const r = await fetch("/nero/urdf/nero_description.urdf");
-    if (!r.ok) throw new Error("모델 파일 없음 — 데스크톱에서 bash tools/fetch_nero_urdf.sh 실행 후 새로고침");
+    if (!r.ok) throw new Error(L("모델 파일 없음 — 데스크톱에서 bash tools/fetch_nero_urdf.sh 실행 후 새로고침", "model files missing — run bash tools/fetch_nero_urdf.sh on the desktop, then reload"));
     const doc = new DOMParser().parseFromString(await r.text(), "text/xml");
     const children = new Set();
     doc.querySelectorAll("robot > joint").forEach(j => {
@@ -662,7 +718,7 @@ const view = (() => {
       if (!geo) return;
       const file = geo.querySelector("mesh").getAttribute("filename").split("/").pop();
       links[name].Tv = originT(geo.querySelector("origin"));
-      jobs.push(fetch("/nero/meshes/" + file).then(x => { if (!x.ok) throw new Error("메시 없음: " + file); return x.arrayBuffer(); })
+      jobs.push(fetch("/nero/meshes/" + file).then(x => { if (!x.ok) throw new Error(L("메시 없음: ", "mesh missing: ") + file); return x.arrayBuffer(); })
                 .then(ab => { links[name].mesh = stl(ab); }));
     });
     await Promise.all(jobs);
@@ -728,7 +784,7 @@ const view = (() => {
   let tPrev = performance.now();
   function frame(t) {
     requestAnimationFrame(frame);
-    try { paint(t); } catch (err) { msg.textContent = "3D 오류: " + err.message; }
+    try { paint(t); } catch (err) { msg.textContent = L("3D 오류: ", "3D error: ") + err.message; }
   }
   function paint(t) {
     const dt = Math.min(0.1, (t - tPrev) / 1000); tPrev = t;
@@ -757,14 +813,76 @@ const view = (() => {
       Object.values(links).forEach(l => { if (l.mesh) draw(l.mesh, mul(Tc[l.name], l.Tv), [0.3, 0.6, 1, 0.22], 1, gl.TRIANGLES); });
       gl.depthMask(true); gl.disable(gl.BLEND);
     }
-    info.textContent = (live ? "실시간 (측정 관절각)" : q ? "멈춤 — 마지막 수신 자세" : "텔레옵 연결 대기") +
+    info.textContent = (live ? L("실시간 (측정 관절각)", "Live (measured joints)") : q ? L("멈춤 — 마지막 수신 자세", "Stopped — last pose") : L("텔레옵 연결 대기", "Waiting for the arm")) +
       (q ? "\n" + q.map((v, i) => `j${i+1} ${deg(v)}°`).join("\n") : "") +
-      (live && qc && q && qc.some((v, i) => Math.abs(v - q[i]) > 0.02) ? "\n파란 반투명 = 명령 자세" : "");
+      (live && qc && q && qc.some((v, i) => Math.abs(v - q[i]) > 0.02) ? L("\n파란 반투명 = 명령 자세", "\nblue ghost = commanded pose") : "");
   }
-  load().catch(err => { msg.textContent = "3D 모델: " + err.message; });
+  load().catch(err => { msg.textContent = L("3D 모델: ", "3D model: ") + err.message; });
   requestAnimationFrame(frame);
   return {pose};
 })();
+
+// ---- demo layout: status line, buttons, RGB / depth tiles cropped from the one side-by-side stream
+function demoRender(live, busy, estop) {
+  dot("dd-link", live); dot("dd-vision", state.vision); dot("dd-rail", live ? !!(st.rail && st.rail.up) : null);
+  const ds = $("dstate");
+  let txt = "Not connected", cls = "bad";
+  if (live && estop) txt = "E-STOP — release in the red bar";
+  else if (live && st.cycle) { txt = "Cycle " + st.cycle; cls = "busy"; }
+  else if (live && busy) { txt = "Moving"; cls = "busy"; }
+  else if (live) { txt = "Ready" + (st.last_station ? " — at " + (labels[st.last_station] || st.last_station) : ""); cls = ""; }
+  ds.className = cls; ds.innerHTML = "<b></b>"; ds.firstChild.textContent = txt;
+  $("d-stop").disabled = !(live && st.cycle);
+  $("d-railstop").disabled = !live || !(st && st.rail);
+  const p = cyNames(cySpec.value);
+  $("d-seq").textContent = p.map(([a, b]) => `${labels[a] || a} → ${labels[b] || b}`).join(" · ")
+    + (parseInt(cyRep.value) > 1 ? ` ×${cyRep.value}` : "");
+}
+if (DEMO) {
+  $("d-run").addEventListener("click", () => {
+    const p = cyNames(cySpec.value);
+    if (!p.length) { toast("Set the cycle order in the normal panel (/) first"); return; }
+    const txt = p.map(([a, b]) => `${labels[a] || a} → ${labels[b] || b}`).join(", ");
+    if (!confirm(`Start the cycle?\n\n${txt}${parseInt(cyRep.value) > 1 ? "  ×" + cyRep.value : ""}\n\nThe arm moves on its own. E-STOP / Esc if anything goes wrong.`)) return;
+    post("/api/cmd", {cmd: "cycle", spec: cySpec.value, repeat: parseInt(cyRep.value) || 1});
+  });
+  // the shared E-stop bar and recorder in English here
+  $("estopbar").firstChild.textContent = "⛔ E-STOP — automatic motion cancelled, the arm holds where it is, the rail is stopped. ";
+  $("armrelease").textContent = "Release";
+  $("rec-btn").textContent = "● Record";
+  $("rec-tc").parentNode.lastChild.textContent = " Clock";
+  $("d-stop").addEventListener("click", () => post("/api/urgent", {what: "cycle_stop"}));
+  $("d-railstop").addEventListener("click", () => post("/api/urgent", {what: "rail_stop"}));
+  $("d-estop").addEventListener("click", armStop);
+  // vision_pc --stream sends colour | depth side by side: one <img> per tile, shifted so its half shows
+  const tiles = [["t-rgb", 0], ["t-depth", 1]].map(([id, half]) => {
+    const t = $(id), img = t.querySelector("img"), crop = t.querySelector(".crop"), msg = t.querySelector(".msg");
+    return {t, img, crop, msg, half};
+  });
+  let on = false, retry = null;
+  const fit = () => tiles.forEach(o => {
+    const W = o.img.naturalWidth, H = o.img.naturalHeight;
+    if (!W || !H) { o.crop.style.width = o.crop.style.height = "0px"; return; }
+    const both = W / H > 1.9, w = both ? W / 2 : W;
+    if (o.half && !both) { o.crop.style.width = "0px"; o.msg.textContent = "No depth (--stream-no-depth)"; return; }
+    const s = Math.min(o.t.clientWidth / w, o.t.clientHeight / H);
+    o.crop.style.width = (w * s) + "px"; o.crop.style.height = (H * s) + "px";
+    o.img.style.width = (W * s) + "px"; o.img.style.left = (o.half ? -w * s : 0) + "px";
+    o.msg.textContent = "";
+  });
+  const start = () => tiles.forEach(o => { if (state.stream) o.img.src = state.stream + "?d" + o.half + "=" + Date.now(); });
+  tiles.forEach(o => {
+    o.img.onload = fit;
+    o.img.onerror = () => { on = false; o.img.removeAttribute("src"); o.msg.textContent = "Waiting for the camera…";
+      clearTimeout(retry); retry = setTimeout(() => { if (state.vision && !on) { on = true; start(); } }, 2000); };
+  });
+  setInterval(() => {
+    if (state.vision && !on) { on = true; start(); }
+    else if (!state.vision && on) { on = false; tiles.forEach(o => { o.img.removeAttribute("src"); o.msg.textContent = "Camera off — start vision in the normal panel (/)"; o.crop.style.width = "0px"; }); }
+    fit();
+  }, 1000);
+  window.addEventListener("resize", fit);
+}
 
 connect();
 render();

@@ -939,7 +939,7 @@ class SpaceMouseTeleop:
                    "w": self.save_mid, "d": self.descend, "u": self.lift,
                    "L": lambda: self.level_checkpoint("(key L)", force=True),
                    "x": self.rail_arm, "s": self.rail_stop, "X": self.rail_stop,
-                   "E": self.estop_release_key, "C": self.run_cycle}
+                   "E": self.estop_release_key, "C": self.run_cycle, "R": self.record_drive}
         if self._rail_armed_t and k != "x":
             armed, self._rail_armed_t = time.monotonic() - self._rail_armed_t < 3.0, 0.0
             if armed and k in "0123456789":
@@ -1634,6 +1634,62 @@ class SpaceMouseTeleop:
         print(f"[teleop] transit path {rec['from']} → {st_to.name} saved: {t_out[-1]:.1f} s of drive "
               f"({len(q_out)} pts, {len(q)-k} trailing samples replaced by the aligned descend) → {path}")
 
+    def record_drive(self):
+        """R (2026-12-19): record ONLY a drive between two existing stations — no station is re-taught (h / j
+        would re-save the pose and, with a recording running, overwrite that drive). First R at a station:
+        start recording from it. Drive with the puck (x1..x4 for the rail as usual) to the hover of the other
+        station and press R again there: the drive is saved as path_<from>_to_<that station>.
+        The station is the one whose hover is nearest the TCP (<= 40 mm, same rail sensor)."""
+        import stations as stn  # noqa: WPS433
+        rec = self.path_rec
+        if rec is None:
+            st = self.last_station
+            if st is None:
+                print("[teleop] R: go to the start station first (its tag key), then R")
+                return
+            d_mm = float(np.linalg.norm(self.p - st.p_np)) * 1e3
+            if d_mm > 40:
+                print(f"[teleop] R: the arm is {d_mm:.0f} mm from {st.name}'s hover — go there first (its tag key), then R")
+                return
+            self.path_rec = dict(**{"from": st.name}, t=[], q=[], rail_events=[], only_path=True,
+                                 rail0=self.rail.pos if self.rail is not None else None)
+            print(f"[teleop] R: recording a drive from {st.name} (no station changes). Drive to the other station's "
+                  f"hover and press R there (rail: x1..x4). Stations stay as they are.")
+            return
+        best = None
+        rail_now = self.rail.pos if self.rail is not None else None
+        for n in stn.list_stations():
+            if n == rec["from"]:
+                continue
+            try:
+                st = stn.Station.load(n)
+            except (OSError, ValueError, KeyError):
+                continue
+            if st.rail and rail_now and st.rail != rail_now:
+                continue
+            d = float(np.linalg.norm(self.p - st.p_np))
+            if best is None or d < best[0]:
+                best = (d, st)
+        if best is None or best[0] > 0.04:
+            print(f"[teleop] R: no station hover within 40 mm here"
+                  + (f" (nearest {best[1].name}, {best[0]*1e3:.0f} mm)" if best else "")
+                  + " — drive closer and press R again (still recording)")
+            return
+        d, st = best
+        if st.T_pre_grasp is not None:
+            p_grasp = st.p_np + st.R_np @ np.asarray(st.T_pre_grasp_np, float)[:3, 3]
+        else:
+            p_grasp = st.p_np - self.hover_m * np.asarray(self.s.up, float)
+        old = stn.path_file(rec["from"], st.name)
+        if os.path.exists(old):
+            os.replace(old, old + ".bak")
+            print(f"[teleop] R: the earlier drive {rec['from']} → {st.name} kept as {os.path.basename(old)}.bak")
+        self._finish_path_recording(st, p_grasp)
+        self.path_rec = None
+        self.last_station = st
+        print(f"[teleop] R: drive {rec['from']} → {st.name} saved ({d*1e3:.0f} mm from its hover); stations unchanged. "
+              f"Press {st.name.split('_')[-1]} to align there.")
+
     GUESS_TOL_RAD = 0.25                          # arm this close (joint norm) to a recorded drive = it is on it
 
     def _guess_last_station(self, st_to):
@@ -2278,7 +2334,7 @@ class SpaceMouseTeleop:
         t0 = next_t = time.perf_counter()
         n = 0
         print("[teleop] running — l lock/free  f fine  p point  y yaw-lock  h PICK-teach  w mid-point  j PLACE-teach  H re-teach pose only  <tag id digits>/b go+align  d descend  u lift  , . elbow  n posture  0 list  t/a station  "
-              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  E release E-stop (panel red button)  C cycle (--cycle)  o open  G grip  q quit")
+              "r path  e episode  g gripper  [ ] gap-/+  L level-now  i level-ref  k mount-fit  c cam-fit  v tags  SPACE hold  S resync  s rail-stop  E release E-stop (panel red button)  C cycle (--cycle)  R record a drive only  o open  G grip  q quit")
         try:
             while not self.quit:
                 now = time.perf_counter()

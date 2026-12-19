@@ -557,6 +557,27 @@ def test_cycle(tmpdir):
     assert t2.lift()
     s2.hold(0.5)
     dp = s2.p - p0
+    # R: record a drive only — start at a station, save at the nearest other hover, no station saved
+    hov = types.SimpleNamespace(name="place_27", p_np=t2.p.copy(), q_np=s2.q_cmd.copy(), rail=None)
+    t2.last_station, t2.path_rec = hov, None
+    t2.record_drive()
+    assert t2.path_rec is not None and t2.path_rec["from"] == "place_27"
+    far = types.SimpleNamespace(name="pick_29", p_np=t2.p + np.array([0.0, 0.2, 0.0]), R_np=t2.R.copy(), q_np=s2.q_cmd.copy(),
+                                rail=None, T_pre_grasp=np.eye(4).tolist(), T_pre_grasp_np=np.eye(4))
+    saved = []
+    real_ls, real_load, real_fin = stn.list_stations, stn.Station.load, t2._finish_path_recording
+    stn.list_stations = lambda directory=None: ["place_27", "pick_29"]
+    stn.Station.load = staticmethod(lambda n, *a, **k: far)
+    t2._finish_path_recording = lambda st, pg: saved.append(st.name)
+    try:
+        t2.record_drive()                                     # 200 mm away: keeps recording
+        assert not saved and t2.path_rec is not None
+        far.p_np = t2.p + np.array([0.0, 0.01, 0.0])
+        t2.record_drive()
+        assert saved == ["pick_29"] and t2.path_rec is None and t2.last_station is far
+    finally:
+        stn.list_stations, stn.Station.load = real_ls, real_load
+    print("RECORD R starts at a station, saves only at a hover within 40 mm, no station re-taught")
     print(f"LIFTUP place_27 straight up {dp @ s2.up * 1e3:.1f} mm, sideways {np.linalg.norm(dp - (dp @ s2.up) * s2.up) * 1e3:.2f} mm")
     assert abs(dp @ s2.up - 0.03) < 1e-3 and np.linalg.norm(dp - (dp @ s2.up) * s2.up) < 1e-3
     assert np.linalg.norm(log_rot(s2.R @ R0.T)) < 1e-3
