@@ -1895,8 +1895,10 @@ class SpaceMouseTeleop:
         print(f"[teleop] at the grasp pose of {st.name} (blind descent)" if ok else f"[teleop] descend rejected: {self.s.last_reject}")
         return bool(ok)
 
-    def lift(self):
-        """u: back up from the grasp pose to the hover pose (inverse of the approach)."""
+    def lift(self, align=True):
+        """u: back up from the grasp pose to the hover pose (inverse of the approach).
+        align=False (the cycle, 2026-12-20): no tag re-align at the hover — the next drive leaves from there anyway
+        and its start fit takes up the small offset."""
         import visual_align as va  # noqa: WPS433
         from nero_stream import inv_T  # noqa: WPS433
         st = self.last_station
@@ -1916,12 +1918,13 @@ class SpaceMouseTeleop:
             print(f"[teleop] {st.name}: lifted straight up {up_m*1e3:.0f} mm" if ok
                   else f"[teleop] lift rejected: {self.s.last_reject}")
             return bool(ok)
-        self._wizard_begin(f"LIFT back to the hover pose of {st.name}" + (" (then tag-aligned)" if st.anchor is not None and self.camera is not None else ""))
+        align = align and st.anchor is not None and self.camera is not None
+        self._wizard_begin(f"LIFT back to the hover pose of {st.name}" + (" (then tag-aligned)" if align else ""))
         self._freeze_level("leaving the jig")
         ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.01, w=0.1)
         self.s.hold(0.3)
         res = None
-        if ok and st.anchor is not None and self.camera is not None:
+        if ok and align:
             # back at the hover: the tag (not the IMU) puts it exactly on the taught hover view
             res = va.align(self.s, self.detect_tags, st, self.T_tool_cam, log=print)
             self.s.hold(0.2)
@@ -2016,7 +2019,7 @@ class SpaceMouseTeleop:
             if pick and not getattr(self.gripper, "grasped", True):
                 print(f"[cycle] {tag} {name}: nothing held — going on (empty runs allowed)")
         print(f"[cycle] {tag} {name}: u")
-        if not self.lift() or self.s.estop.is_set():
+        if not self.lift(align=False) or self.s.estop.is_set():
             return False, f"lift out of {name} failed"
         return True, ""
 

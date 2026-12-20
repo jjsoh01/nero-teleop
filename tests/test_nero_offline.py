@@ -517,7 +517,7 @@ def test_cycle(tmpdir):
     tele.go_back_to_station = go
     tele._cycle_aligned = lambda name: (True, "ok")
     tele.descend = lambda: calls.append("d") or True
-    tele.lift = lambda: calls.append("u") or True
+    tele.lift = lambda align=True: calls.append("u" if not align else "u+align") or True
     real = stn.list_stations
     stn.list_stations = lambda directory=None: ["pick_30", "place_2", "pick_25", "place_1"]
     try:
