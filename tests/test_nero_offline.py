@@ -539,6 +539,17 @@ def test_cycle(tmpdir):
     finally:
         stn.list_stations = real
     print("CYCLE  runner: 2 pick & place in order (release = +10 mm); stops where descend fails")
+    # driven away from the last station (puck / rail): its drives are not joined, the go is straight as before
+    from types import SimpleNamespace  # noqa: WPS433
+    R_h, p_h = tele.s.fk(tele.s.q_meas)
+    here = SimpleNamespace(p_np=np.asarray(p_h), R_np=np.asarray(R_h), T_pre_grasp=None, rail="SW3")
+    away = SimpleNamespace(p_np=np.asarray(p_h) + [0.0, 0.10, 0.0], R_np=np.asarray(R_h), T_pre_grasp=None, rail="SW3")
+    tele.rail = SimpleNamespace(pos="SW3")
+    assert tele._near_station(here) and not tele._near_station(away)
+    tele.rail = SimpleNamespace(pos="SW1")
+    assert not tele._near_station(here), "same arm pose, other rail sensor: not there"
+    tele.rail = None
+    print("CYCLE  away from the last station (10 cm, or another rail sensor): no join, straight go")
     # vertical entry: across at 40 mm, then straight down 40 mm (+ 1 mm wobble) → cut at the corner, h = 40 mm
     import path_smooth as psm  # noqa: WPS433
     pts = [P0 + np.array([0.0, -0.06 + 0.006 * i, 0.04]) for i in range(11)]

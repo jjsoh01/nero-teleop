@@ -1744,12 +1744,29 @@ class SpaceMouseTeleop:
         rot_corr.hold = False                      # set by path_smooth for the slow rack zones (2026-12-18)
         return rot_corr
 
+    def _near_station(self, st, mm=60.0):
+        """Is the arm still at st (TCP within mm of its hover, or of its grasp pose, and on st's rail)?"""
+        rail_now = self.rail.pos if self.rail is not None else None
+        if rail_now and getattr(st, "rail", None) and rail_now != st.rail:
+            return False
+        p = np.asarray(self.s.fk(self.s.q_meas)[1], float)
+        d = float(np.linalg.norm(p - st.p_np))
+        if st.T_pre_grasp is not None:
+            pg = st.p_np + st.R_np @ np.asarray(st.T_pre_grasp_np, float)[:3, 3]     # = (hover @ T_pre_grasp).p
+            d = min(d, float(np.linalg.norm(p - pg)))
+        return d <= mm * 1e-3
+
     def replay_transit(self, st_to):
         """Follow the recorded drive from the last station to st_to (sped up), then align."""
         import stations as stn  # noqa: WPS433
         import visual_align as va  # noqa: WPS433
         name_from = self.last_station.name if self.last_station is not None else None
         rec, reverse = stn.load_path_any(name_from, st_to.name) if name_from else (None, False)
+        if rec is None and name_from and not self._near_station(self.last_station):
+            # 2026-12-20: driven away with the puck / rail after the last station (e.g. place_2, then rail to SW1):
+            # its drives say nothing about where the arm is now — go straight as before, no join
+            print(f"[teleop] the arm is no longer at {name_from} — no drive to join, going straight to {st_to.name}")
+            return None
         if rec is None and name_from:
             # e.g. 96-well place → 24-well pick: no drive between them — join their drives to the mid point
             # (2026-12-18: without one the arm went straight and hit things)
