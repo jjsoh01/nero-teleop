@@ -78,6 +78,7 @@ class XL430TeleopGripper:
         self.is_open = True
         self.grasped = False
         self.busy = False
+        self.gap_mm = None                       # last read gap (status, every 0.5 s / after each command)
         self.n_fail = 0                          # commands that failed (also after the retry) — the cycle checks it
         self.status_line = "gripper: connecting"
         self.open_m = (cfg.gap_open_mm or 0.0) * 1e-3
@@ -100,7 +101,7 @@ class XL430TeleopGripper:
         """Only the newest open/grip waits: a burst of g (2026-12-08: 480 queued, the jaws kept opening and
         closing for minutes) collapses to its last command instead of being played out one by one."""
         with self._q.mutex:
-            kept = [x for x in self._q.queue if x[0] not in ("open", "grip")]
+            kept = [x for x in self._q.queue if x[0] not in ("open", "grip", "move_by", "close_full", "gap")]
             self._q.queue.clear()
             self._q.queue.extend(kept)
         self._q.put(item)
@@ -115,11 +116,27 @@ class XL430TeleopGripper:
         self.is_open = False
         self._replace_pending(("grip", (object_mm, force_pct)))
 
-    def grip_by(self, max_mm):
-        """Close at most max_mm from the present gap with the g output limit (stops on an object; an empty
-        gripper just ends max_mm narrower). Cycle pick, 2026-12-18: runs without parts too."""
+    def grip_by(self, max_mm, pct=None):
+        """Close at most max_mm from the present gap with a capped output (stops on an object; an empty
+        gripper just ends max_mm narrower). Cycle pick, 2026-12-18: runs without parts too.
+        pct None = the g output (CLOSE_PWM_PCT); the cycle passes its own (faster, 2026-12-20)."""
         self.is_open = False
-        self._replace_pending(("grip_by", (float(max_mm),)))
+        self._replace_pending(("move_by", (-float(max_mm), pct)))
+
+    def open_by(self, mm, pct=None):
+        """Open at most mm from the present gap with a capped output (inner grip: closed jaws inside a disk lid
+        spread against its wall, 2026-12-20). pct None = the g output."""
+        self.is_open = True
+        self._replace_pending(("move_by", (float(mm), pct)))
+
+    def close_full(self):
+        """Jaws together (free move; the output drops to the g output once there so they do not squeeze)."""
+        self.is_open = False
+        self._replace_pending(("close_full", ()))
+
+    def set_gap(self, gap_mm):
+        """Move to this gap (free move output)."""
+        self._replace_pending(("gap", (float(gap_mm),)))
 
     def close_driver(self):
         self._stop.set()
@@ -149,7 +166,7 @@ class XL430TeleopGripper:
                     self._exec(cmd, args)
                     break
                 except Exception as e:  # noqa: BLE001
-                    if attempt == 1 and cmd in ("open", "jog"):
+                    if attempt == 1 and cmd in ("open", "jog", "gap", "close_full"):
                         self.log(f"[gripper] {cmd} failed ({e.__class__.__name__}: {e}) — retrying once")
                         time.sleep(0.3)
                         continue
@@ -181,20 +198,36 @@ class XL430TeleopGripper:
                 g.wait_until_settled(timeout_s=8.0)       # a low output closes slower
                 self.grasped = g.is_grasped()
             self.log(f"[gripper] {'GRASPED' if self.grasped else 'closed (nothing held)'}")
-        elif cmd == "grip_by":
+        elif cmd == "move_by":                            # grip_by (delta < 0) / open_by (delta > 0)
             if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
-                raise RuntimeError("grip_by needs the mm calibration (setcal --open-mm)")
-            f = self.close_pwm_pct
+                raise RuntimeError("grip_by / open_by need the mm calibration (setcal --open-mm)")
+            delta, pct = (args + (None,))[:2]
+            f = min(self.close_pwm_pct if pct is None else float(pct), g.cfg.move_pwm_pct)
             gap0 = g.get_gap_mm()
             g._grip_load_threshold = min(g.cfg.grasp_load_pct, round(f * 0.6, 1))
             g._holding = False
             g.set_output_limit(g.cfg.move_pwm_pct)
-            g.set_gap_mm(max(g.cfg.gap_closed_mm, gap0 - args[0]))
-            g.set_output_limit(f)                         # squeeze capped like g
+            g.set_gap_mm(max(g.cfg.gap_closed_mm, gap0 + delta))
+            g.set_output_limit(f)                         # the squeeze is capped
             g.wait_until_settled(timeout_s=6.0)
             self.grasped = g.is_grasped()
-            self.log(f"[gripper] closed by up to {args[0]:.0f} mm from {gap0:.1f}: gap {g.get_gap_mm():.1f} mm, "
-                     + ("GRASPED" if self.grasped else "nothing held"))
+            self.log(f"[gripper] {'closed' if delta < 0 else 'opened'} by up to {abs(delta):.0f} mm from {gap0:.1f} "
+                     f"(output {f:.0f}%): gap {g.get_gap_mm():.1f} mm, " + ("GRASPED" if self.grasped else "nothing held"))
+        elif cmd == "close_full":
+            if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
+                raise RuntimeError("close_full needs the mm calibration (setcal --open-mm)")
+            g._holding = False
+            g.set_output_limit(g.cfg.move_pwm_pct)
+            g.set_gap_mm(g.cfg.gap_closed_mm)
+            g.wait_until_settled(timeout_s=6.0)
+            g.set_output_limit(self.close_pwm_pct)       # together, not squeezing
+            self.grasped = False
+            self.log(f"[gripper] closed fully: gap {g.get_gap_mm():.1f} mm")
+        elif cmd == "gap":
+            g.open(gap_mm=args[0], touch=False)
+            self.is_open = True
+            self.grasped = False
+            self.log(f"[gripper] gap set to {g.get_gap_mm():.1f} mm (asked {args[0]:.1f})")
         elif cmd == "jog":
             if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
                 self.log("[gripper] jog needs the mm calibration: python src/xl430_gripper.py setcal --open-mm <measured>")
@@ -209,6 +242,7 @@ class XL430TeleopGripper:
             self.status_line = f"gripper: read error {e.__class__.__name__}"
             return
         gap = st.get("gap_mm")
+        self.gap_mm = gap
         parts = [f"gap {gap:.1f} mm" if gap is not None else f"pos {st['position_tick']} tick",
                  f"load {st['load_pct']:+.0f}%"]
         if self.busy:

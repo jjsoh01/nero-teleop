@@ -396,7 +396,11 @@ class SpaceMouseTeleop:
         self._cycle_stop = False                  # panel: stop after the current pair (link thread)
         self._cycle_tag = None                    # "1/2 pick pick_30" while a cycle runs (status / panel)
         self.cycle_release_mm = 10.0              # cycle release: jaws this much wider than the grip
-        self.cycle_grip_mm = 10.0                 # cycle pick: close at most this much (nothing held = go on)
+        self.cycle_grip_mm = 10.0
+        self.cycle_grip_pct = 12.0                # cycle grip output % (g uses CLOSE_PWM_PCT 7; 7 closed too slowly)
+        self.inner_grip = {"pick_29"}            # picks gripped from inside (disk lid): close on the way, open to grip
+        self.cycle_inner_mm = 10.0
+        self._pair_place, self._inner_place, self._gap_restore = {}, None, None                 # cycle pick: close at most this much (nothing held = go on)
         self.hover_at = {}                        # station → H re-teaches its hover this many m above the grasp pose
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
@@ -2019,10 +2023,29 @@ class SpaceMouseTeleop:
         what = "pick" if pick else "place"
         if self.s.estop.is_set():
             return False, "E-STOP"
+        inner = pick and name in self.inner_grip
+        g_fail0 = getattr(self.gripper, "n_fail", 0)
+        if self.gripper is not None and pick:
+            # set the jaws while the arm drives there (2026-12-20, user: not above the pick)
+            if inner:
+                # disk lid: jaws together, in, then spread inside the lid; the gap before is restored afterwards
+                if self._gap_restore is None:
+                    self._gap_restore = getattr(self.gripper, "gap_mm", None)
+                print(f"[cycle] {tag} {name}: closing the jaws fully on the way (inner grip)")
+                self.gripper.close_full()
+            elif self._gap_restore is not None:
+                print(f"[cycle] {tag} {name}: jaws back to {self._gap_restore:.1f} mm on the way (after the inner grip)")
+                self.gripper.set_gap(self._gap_restore)
+                self._gap_restore = None
         print(f"[cycle] {tag} {what} {name}: go")
         self.go_back_to_station(name)
         if self.s.estop.is_set():
             return False, "E-STOP"
+        if self.gripper is not None and pick:
+            if not self._gripper_wait():
+                return False, "the gripper did not finish on the way"
+            if getattr(self.gripper, "n_fail", 0) != g_fail0:
+                return False, f"the gripper command on the way to {name} failed (see [gripper]) — not going down"
         ok, txt = self._cycle_aligned(name)
         print(f"[cycle] {tag} at {name}: {txt}")
         if not ok:
@@ -2033,10 +2056,20 @@ class SpaceMouseTeleop:
         if self.gripper is not None:
             # release = jaws only cycle_release_mm wider than the grip (2026-12-18, user: the full open did not
             # work well; nothing else) — the next pick grips from there
-            print(f"[cycle] {tag} {name}: " + ("grip" if pick else f"release (+{self.cycle_release_mm:.0f} mm)"))
+            inner_place = not pick and name == self._inner_place
+            print(f"[cycle] {tag} {name}: " + (f"grip inside (open +{self.cycle_inner_mm:.0f} mm)" if inner else
+                                               "grip" if pick else
+                                               f"release (close {self.cycle_inner_mm:.0f} mm, inner grip)" if inner_place else
+                                               f"release (+{self.cycle_release_mm:.0f} mm)"))
             n_fail = getattr(self.gripper, "n_fail", 0)
-            if pick:
-                self.gripper.grip_by(self.cycle_grip_mm)     # at most 10 mm; runs without parts too
+            if inner:
+                self.gripper.open_by(self.cycle_inner_mm, pct=self.cycle_grip_pct)
+                self._inner_place = self._pair_place.get(name)
+            elif pick:
+                self.gripper.grip_by(self.cycle_grip_mm, pct=self.cycle_grip_pct)   # at most 10 mm; runs without parts too
+            elif inner_place:
+                self.gripper.grip_by(self.cycle_inner_mm, pct=self.cycle_grip_pct)
+                self._inner_place = None
             else:
                 self.gripper.jog(self.cycle_release_mm)
             if not self._gripper_wait():
@@ -2069,6 +2102,9 @@ class SpaceMouseTeleop:
             print(f"[cycle] a drive from {self.path_rec.get('from')} is being recorded — finish it (w / j) first")
             return False
         self._cycle_stop = False
+        self._pair_place = dict(pairs)
+        self._inner_place = None
+        self._gap_restore = None
         total = len(pairs) * repeat
         print(f"[cycle] START: {' , '.join(f'{a} → {b}' for a, b in pairs)}" + (f"  x{repeat}" if repeat > 1 else ""))
         t0 = time.monotonic()
@@ -2556,6 +2592,12 @@ def _parse():
     ap.add_argument("--cycle-repeat", type=int, default=1, help="how many times C runs the whole cycle")
     ap.add_argument("--cycle-release-mm", type=float, default=10.0,
                     help="cycle: release by opening the jaws only this much wider than the grip (needs the mm calibration)")
+    ap.add_argument("--cycle-grip-pct", type=float, default=12.0,
+                    help="cycle grip / inner-grip output %% (g stays at 7 %%; 7 closed too slowly)")
+    ap.add_argument("--inner-grip", default="pick_29", metavar="PICK[,...]",
+                    help="cycle picks gripped from inside (disk lid): jaws closed on the way there, after d open "
+                         "--cycle-inner-mm; its place closes that much; the next pick gets the gap back. '' = off")
+    ap.add_argument("--cycle-inner-mm", type=float, default=10.0)
     ap.add_argument("--cycle-grip-mm", type=float, default=10.0,
                     help="cycle pick: close the jaws at most this much (stops on a part; nothing held = go on)")
     ap.add_argument("--hover-at", default="place_26:30", metavar="STATION:MM[,...]",
@@ -2824,6 +2866,9 @@ def main():
         tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)
+        tele.cycle_grip_pct = float(a.cycle_grip_pct)
+        tele.cycle_inner_mm = float(a.cycle_inner_mm)
+        tele.inner_grip = {x.strip() for x in a.inner_grip.split(",") if x.strip()}
         for item in filter(None, (x.strip() for x in a.hover_at.split(","))):
             try:
                 n, mm = item.split(":")

@@ -507,8 +507,20 @@ def test_cycle(tmpdir):
             self.is_open, self.grasped = bool(o), not o
         def jog(self, mm):
             calls.append(f"jog {mm:+.0f}")
-        def grip_by(self, mm):
+            self.gap_mm += mm
+        gap_mm = 44.0
+        def grip_by(self, mm, pct=None):
             calls.append(f"grip {mm:.0f}")
+            self.gap_mm -= mm
+        def open_by(self, mm, pct=None):
+            calls.append(f"open_by {mm:.0f}")
+            self.gap_mm += mm
+        def close_full(self):
+            calls.append("close_full")
+            self.gap_mm = 0.0
+        def set_gap(self, mm):
+            calls.append(f"gap {mm:.0f}")
+            self.gap_mm = mm
     tele.gripper = G()
     tele.s.hold = lambda *a, **k: None
     def go(name):
@@ -527,6 +539,17 @@ def test_cycle(tmpdir):
         want = ["go pick_30", "d", "grip 10", "u", "go place_2", "d", "jog +10", "u",
                 "go pick_25", "d", "grip 10", "u", "go place_1", "d", "jog +10", "u"]
         assert calls == want, calls
+        # disk lid (inner grip): jaws closed on the way to pick_29, spread inside it, its place closes again,
+        # the next pick (tipbox) gets the earlier gap back on its way
+        calls.clear()
+        tele.gripper.gap_mm = 34.0
+        pairs2 = [("pick_31", "place_27"), ("pick_29", "place_26")]
+        assert tele.run_cycle(pairs2, 2)
+        want2 = ["go pick_31", "d", "grip 10", "u", "go place_27", "d", "jog +10", "u",
+                 "close_full", "go pick_29", "d", "open_by 10", "u", "go place_26", "d", "grip 10", "u"]
+        want2 = want2 + ["gap 34"] + want2[:8] + want2[8:]
+        assert calls == want2, calls
+        print("CYCLE  disk lid: closed on the way, open 10 mm to grip, close 10 mm to place, tipbox gap restored")
         calls.clear()
         tele.descend = lambda: calls.append("d") or tele.last_station.name != "place_2"
         assert not tele.run_cycle(pairs, 1)
