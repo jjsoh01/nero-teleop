@@ -397,6 +397,7 @@ class SpaceMouseTeleop:
         self._cycle_tag = None                    # "1/2 pick pick_30" while a cycle runs (status / panel)
         self.cycle_release_mm = 10.0              # cycle release: jaws this much wider than the grip
         self.cycle_grip_mm = 10.0                 # cycle pick: close at most this much (nothing held = go on)
+        self.hover_at = {}                        # station → H re-teaches its hover this many m above the grasp pose
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
@@ -1375,6 +1376,9 @@ class SpaceMouseTeleop:
             return
         if not self._vision_ok(f"{kind} teach"):
             return
+        cur_name = getattr(self.last_station, "name", None)
+        # per-station hover height (2026-12-20, disk place 30 mm): H at the grasp pose of that station
+        hover_m = self.hover_at.get(cur_name, self.hover_m) if pose_only else self.hover_m
         self._freeze_level("hover-teach lift")
         p_grasp, R_grasp = self.p.copy(), self.R.copy()
         # tags as seen from the grasp pose itself (camera still sees them inserted) → camera-guided descent
@@ -1391,13 +1395,13 @@ class SpaceMouseTeleop:
                 T_g = grasp_tags[g_id].T_cam_tag
             grasp_dets = [(k, self._tag_size_of(k), (T_g if k == g_id else v.T_cam_tag), v.reproj_err_px)
                           for k, v in sorted(grasp_tags.items(), key=lambda kv: (kv[0] != g_id, kv[0]))]
-        self._wizard_begin(f"HOVER-TEACH: lifting {self.hover_m*1e3:.0f} mm"
+        self._wizard_begin(f"HOVER-TEACH: lifting {hover_m*1e3:.0f} mm"
                            + (f" and backing {self.hover_back_m*1e3:.0f} mm" if self.hover_back_m else "") + " to read the tag")
         up = self._insertion_axis_up()                              # the rack's own axis if you just drove in, else world up
         fwd = self.R @ (self.cfg.M @ np.array([1.0, 0.0, 0.0]))
         fwd = fwd - up * float(fwd @ up)                            # horizontal part of the tool forward axis
         fwd = fwd / np.linalg.norm(fwd) if np.linalg.norm(fwd) > 0.2 else np.zeros(3)
-        p_hover = p_grasp + up * self.hover_m - fwd * self.hover_back_m
+        p_hover = p_grasp + up * hover_m - fwd * self.hover_back_m
         if not self.s.move_line(p_hover, R_grasp, v=0.01, w=0.1):
             self._wizard_end()
             self._sync_target()
@@ -1416,7 +1420,7 @@ class SpaceMouseTeleop:
             self._wizard_end()
             self._sync_target()
             self._release_level("teach aborted")
-            print(f"[teleop] no tag visible {self.hover_m*1e3:.0f} mm above the grasp pose — staying here. "
+            print(f"[teleop] no tag visible {hover_m*1e3:.0f} mm above the grasp pose — staying here. "
                   "Try --hover-mm 60, or drive so a tag is in view and press t then a.")
             return
         tid = min(tags, key=lambda k: np.linalg.norm(tags[k].T_cam_tag[:3, 3]))
@@ -1444,6 +1448,12 @@ class SpaceMouseTeleop:
         other = f"{'place' if kind == 'pick' else 'pick'}_{tid}"
         if not pose_only and other in stn.list_stations():
             print(f"[teleop] WARNING: tag {tid} is already used by {other} — pick and place should have different tags")
+        if pose_only and hover_m != self.hover_m and name != cur_name:
+            self._wizard_end()
+            self._sync_target()
+            self._release_level("teach aborted")
+            print(f"[teleop] H: lifted {hover_m*1e3:.0f} mm for {cur_name}, but the tag here belongs to {name} — nothing saved")
+            return
         if name in stn.list_stations():
             print(f"[teleop] {name} exists — overwriting")
         detections = [(k, self._tag_size_of(k), (T_avg if k == tid else v.T_cam_tag), v.reproj_err_px)
@@ -1454,7 +1464,7 @@ class SpaceMouseTeleop:
                       for (k, sz, T, e) in grasp_dets]
         st = stn.make_station(name, self.s.q_cmd, self.p, self.R, self.locked,
                               (tid, self._tag_size_of(tid), T_avg, tags[tid].reproj_err_px),
-                              note=f"{kind} hover-teach {self.hover_m*1e3:.0f} mm above the grasp pose ({self.source})",
+                              note=f"{kind} hover-teach {hover_m*1e3:.0f} mm above the grasp pose ({self.source})",
                               detections=detections, detections_grasp=grasp_dets)
         stn.set_approach(st, p_grasp, R_grasp)
         previous_plate = (kind == "pick" and name in stn.list_stations()
@@ -2548,6 +2558,8 @@ def _parse():
                     help="cycle: release by opening the jaws only this much wider than the grip (needs the mm calibration)")
     ap.add_argument("--cycle-grip-mm", type=float, default=10.0,
                     help="cycle pick: close the jaws at most this much (stops on a part; nothing held = go on)")
+    ap.add_argument("--hover-at", default="place_26:30", metavar="STATION:MM[,...]",
+                    help="H at these stations puts the hover MM above the grasp pose (else --hover-mm; disk place). '' = off")
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
@@ -2812,6 +2824,12 @@ def main():
         tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)
+        for item in filter(None, (x.strip() for x in a.hover_at.split(","))):
+            try:
+                n, mm = item.split(":")
+                tele.hover_at[n.strip()] = float(mm) * 1e-3
+            except ValueError:
+                print(f"[teleop] --hover-at {item!r} ignored (STATION:MM)")
         for item in filter(None, (x.strip() for x in a.lift_up.split(","))):
             try:
                 n, mm = item.split(":")
