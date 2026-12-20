@@ -1384,7 +1384,20 @@ class SpaceMouseTeleop:
             return
         cur_name = getattr(self.last_station, "name", None)
         # per-station hover height (2026-12-20, disk place 30 mm): H at the grasp pose of that station
-        hover_m = self.hover_at.get(cur_name, self.hover_m) if pose_only else self.hover_m
+        hover_m = self.hover_m
+        if pose_only and self.hover_at:
+            at = cur_name if cur_name in self.hover_at else None
+            if at is None:                    # e.g. driven there with the puck after a restart (2026-12-20)
+                for n in self.hover_at:
+                    try:
+                        if n in stn.list_stations() and self._near_station(stn.Station.load(n)):
+                            at = n
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+            if at is not None:
+                hover_m, cur_name = self.hover_at[at], at
+                print(f"[teleop] H at {at}: hover {hover_m*1e3:.0f} mm above the grasp pose (--hover-at)")
         self._freeze_level("hover-teach lift")
         p_grasp, R_grasp = self.p.copy(), self.R.copy()
         # tags as seen from the grasp pose itself (camera still sees them inserted) → camera-guided descent
