@@ -4,11 +4,18 @@
 <meta charset="utf-8">
 <title>Nero control</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Apple-site look (2026-12-19): SF Pro on a Mac, else Pretendard (SF-like Latin + Korean, OFL) from the CDN;
+     offline it falls back to the installed fonts -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
 <style>
   :root { --bg:#14161a; --panel:#1d2026; --line:#2c3038; --text:#e6e8eb; --dim:#8b919c;
-          --ok:#3fb950; --bad:#f85149; --warn:#d29922; --acc:#4c8dff; --btn:#2a2f38; --btnh:#353b46; }
+          --ok:#3fb950; --bad:#f85149; --warn:#d29922; --acc:#4c8dff; --btn:#2a2f38; --btnh:#353b46;
+          --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Pretendard Variable", Pretendard,
+                  "Apple SD Gothic Neo", "Helvetica Neue", "Noto Sans KR", "Noto Sans CJK KR", system-ui, sans-serif; }
+  h1, h2, #dbar h1 { letter-spacing:-0.02em; }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, "Noto Sans KR", sans-serif;
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 var(--sans);
+         -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale; letter-spacing:-0.01em;
          height:100vh; display:flex; flex-direction:column; overflow:hidden; }
   header, #busy { flex:none; }
   #split { flex:1; min-height:0; display:flex; }
@@ -87,12 +94,17 @@
   #dbar button { min-height:46px; font-size:16px; font-weight:700; padding:8px 18px; }
   #dbar button.go { background:#1f5130; border-color:var(--ok); }
   #dbar #d-estop { font-size:18px; padding:8px 24px; }
-  #dstate { font:15px/1.3 system-ui, "Noto Sans KR", sans-serif; color:var(--dim); min-width:200px; }
+  #dstate { font:15px/1.3 var(--sans); color:var(--dim); min-width:200px; }
   #dstate b { color:var(--text); }
   #dstate.busy b { color:#ffd479; } #dstate.bad b { color:var(--bad); }
   #dgrid { flex:1; min-height:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:6px; padding:6px; }
+  .seg { display:inline-flex; }
+  .seg button { border-radius:0; margin-left:-1px; }
+  .seg button:first-child { border-radius:6px 0 0 6px; margin-left:0; }
+  .seg button:last-child { border-radius:0 6px 6px 0; }
+  .seg button.on { background:#22406e; border-color:var(--acc); color:#fff; }
   .tile { position:relative; background:#000; border-radius:6px; overflow:hidden; display:flex; align-items:center; justify-content:center; min-height:0; }
-  .tile .cap { position:absolute; left:10px; top:8px; font:600 13px system-ui; color:#fff; background:rgba(0,0,0,.45); padding:2px 8px; border-radius:4px; z-index:2; }
+  .tile .cap { position:absolute; left:10px; top:8px; font:600 13px var(--sans); color:#fff; background:rgba(0,0,0,.45); padding:2px 8px; border-radius:4px; z-index:2; }
   .tile .crop { position:relative; overflow:hidden; }
   .tile .crop img { position:absolute; top:0; height:100%; display:block; }
   .tile .msg { color:var(--dim); position:absolute; }
@@ -185,12 +197,12 @@
   <section class="wide">
     <h2>사이클 — 픽 → 플레이스를 순서대로 자동 (이동·정렬·d·그리퍼·u)</h2>
     <div class="row">
-      <label>순서 <input type="text" id="cy-spec" style="width:340px" placeholder="pick_30>place_2, pick_25>place_1"></label>
+      <input type="hidden" id="cy-spec"><span class="seg" id="cy-sel"></span>
       <label>반복 <input type="number" id="cy-rep" min="1" max="100" value="1"></label>
       <button class="big" id="cy-run" data-cy="1">▶ 사이클 시작</button>
       <button id="cy-stop" title="지금 하는 픽앤플레이스(플레이스까지) 끝나면 멈춤. 바로 멈추려면 ■ 팔 비상정지">■ 이번 것 끝나고 멈춤</button>
     </div>
-    <p class="note" id="cy-preview">픽>플레이스 를 쉼표로. 태그 번호만 써도 됨 (30>2 = pick_30>place_2). 정렬이 안 맞거나 d·u 실패, 아무것도 안 잡히면 그 자리에서 멈춤.</p>
+    <p class="note" id="cy-preview">정렬이 안 맞거나 d·u 실패하면 그 자리에서 멈춤.</p>
   </section>
 
   <!-- rail -->
@@ -310,7 +322,8 @@
     <span class="pill"><span class="dot" id="dd-rail"></span>Rail</span>
     <div id="dstate"><b>—</b></div>
     <span class="grow"></span>
-    <span class="mono" id="d-seq" style="color:var(--dim);font-size:13px"></span>
+    <span class="seg" id="d-sel"></span>
+    <span class="mono" id="d-seq" style="display:none"></span>
     <button class="go" id="d-run" data-cy="1">▶ Start cycle</button>
     <button id="d-stop" title="Stops after the current pick &amp; place">■ Stop after this</button>
     <button class="stop" id="d-railstop">■ Rail stop</button>
@@ -377,7 +390,36 @@ $("armstop").addEventListener("click", armStop);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); armStop(); } }, true);
 // ---- cycle
 const cySpec = $("cy-spec"), cyRep = $("cy-rep");
-cySpec.value = localStorage.getItem("nero-cycle") || "pick_30>place_2, pick_25>place_1";
+// the two taught cycles (2026-12-19): picked with a toggle, no typing
+const CYCLES = [
+  {spec: "pick_30>place_2, pick_25>place_1"},       // 96-well, 24-well
+  {spec: "pick_31>place_27, pick_29>place_26"},     // tip box, disk
+];
+let cySel = Math.min(Math.max(parseInt(localStorage.getItem("nero-cycle-sel") || "0") || 0, 0), CYCLES.length - 1);
+cySpec.value = CYCLES[cySel].spec;
+function cyTitle(c) {
+  return cyNames(c.spec).map(([a]) => (labels[a] || a).replace(/^pick_/, "")).join(" + ");
+}
+function cySelRender() {
+  ["cy-sel", "d-sel"].forEach(id => {
+    const box = $(id);
+    if (!box) return;
+    const key = CYCLES.map(cyTitle).join("|") + cySel;
+    if (box.dataset.key === key) return;
+    box.dataset.key = key; box.innerHTML = "";
+    CYCLES.forEach((c, i) => {
+      const b = document.createElement("button");
+      b.textContent = (i + 1) + ". " + cyTitle(c); b.dataset.cy = "1";
+      b.className = i === cySel ? "on" : "";
+      b.title = cyNames(c.spec).map(([a, p]) => `${labels[a] || a} → ${labels[p] || p}`).join(", ");
+      b.addEventListener("click", () => {
+        cySel = i; cySpec.value = c.spec; localStorage.setItem("nero-cycle-sel", String(i));
+        cySelRender(); cyPreview(); render();
+      });
+      box.appendChild(b);
+    });
+  });
+}
 cyRep.value = localStorage.getItem("nero-cycle-rep") || "1";
 function cyNames(spec) {
   return spec.split(/[,;]/).map(s => s.trim()).filter(Boolean).map(s => {
@@ -391,7 +433,7 @@ function cyPreview() {
   $("cy-preview").textContent = p.map(([a, b], i) => `${i + 1}. ${labels[a] || a} → ${labels[b] || b || "?"}`).join("   ")
     + (parseInt(cyRep.value) > 1 ? `   ×${cyRep.value}` : "");
 }
-cySpec.addEventListener("input", () => { localStorage.setItem("nero-cycle", cySpec.value); cyPreview(); });
+
 cyRep.addEventListener("input", () => { localStorage.setItem("nero-cycle-rep", cyRep.value); cyPreview(); });
 $("cy-run").addEventListener("click", () => {
   const p = cyNames(cySpec.value);
@@ -446,6 +488,7 @@ function render() {
   $("estopbar").style.display = estop ? "flex" : "none";
   $("busy").style.display = busy && !estop ? "block" : "none";
   $("busy").textContent = busy ? `⏳ 팔이 자동으로 움직이는 중: ${st.busy_what} — 버튼은 끝난 뒤에 (레일 정지·팔 비상정지는 바로 됨). 위험하면 ■ 팔 비상정지 / Esc.` : "";
+  cySelRender();
   document.querySelectorAll("[data-k],[data-rail],[data-jog],[data-cy]").forEach(b => b.disabled = !live || busy || estop);
   $("cy-stop").disabled = !(live && st.cycle);
   if (DEMO) demoRender(live, busy, estop);
