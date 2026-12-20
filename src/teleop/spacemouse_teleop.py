@@ -337,6 +337,7 @@ class SpaceMouseTeleop:
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
+        self.entry_clear = {}                     # station → enter from at least this high above its grasp pose
         self.vertical_entry = True                # the drive's last straight-down part as an exact vertical line
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
         self.depth_guard = None                   # set in main when the camera worker is present
@@ -400,6 +401,7 @@ class SpaceMouseTeleop:
         self.cycle_grip_pct = 12.0                # cycle grip output % (g uses CLOSE_PWM_PCT 7; 7 closed too slowly)
         self.inner_grip = {"pick_29"}            # picks gripped from inside (disk lid): close on the way, open to grip
         self.cycle_inner_mm = 10.0
+        self.inner_close_delay_s = 3.0            # user 2026-12-20: closing right at the start was too early
         self._pair_place, self._inner_place, self._gap_restore = {}, None, None                 # cycle pick: close at most this much (nothing held = go on)
         self.hover_at = {}                        # station → H re-teaches its hover this many m above the grasp pose
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
@@ -1770,6 +1772,40 @@ class SpaceMouseTeleop:
             d = min(d, float(np.linalg.norm(p - pg)))
         return d <= mm * 1e-3
 
+    def _entry_from_clear(self, rec, st_to, clear_m, rail_path):
+        """Entry with a minimum height: cut the drive at its last sample (after the last rail move) that is
+        >= clear_m above the grasp pose, its end shifted by the station's drift only. → (rec_cut, drop_to)
+        with drop_to = (q_goal, p_hover, R_hover, h, p_over), p_over = clear_m above the grasp, right above
+        the hover; None when the drive never gets that high there (normal entry then)."""
+        up = np.asarray(self.s.up, float) / np.linalg.norm(self.s.up)
+        R_h, p_h = self.s.fk(st_to.q_np)
+        p_g = p_h + R_h @ np.asarray(st_to.T_pre_grasp_np, float)[:3, 3]
+        h_app = float((p_h - p_g) @ up)                       # hover above the grasp pose
+        h = clear_m - h_app
+        if h <= 0.002:
+            return None
+        q = np.asarray(rec["q"], float)
+        p = np.array([self.s.fk(x)[1] for x in q])
+        h_rec = (p - p[-1]) @ up + h_app                      # above the grasp pose, as recorded
+        ev_end = max((e["i_d"] for e in rail_path.events(rec)), default=-1)
+        ks = [i for i in range(max(ev_end + 1, 1), len(q)) if h_rec[i] >= clear_m - 1e-4]
+        if not ks:
+            print(f"[teleop]   entry: the drive is never {clear_m*1e3:.0f} mm above {st_to.name}'s floor after the rail "
+                  "— normal entry")
+            return None
+        k = ks[-1]
+        drift = p_h - p[-1]                                   # station now vs where the drive ended
+        R_k, p_k = self.s.fk(q[k])
+        q_goal = self.s.ik_near(q[k], p_k + drift, R_k)
+        if q_goal is None:
+            q_goal = q[k]
+        p_over = p_h + h * up
+        side = float(np.linalg.norm((p_k + drift - p_over) - ((p_k + drift - p_over) @ up) * up))
+        print(f"[teleop]   entry: leave the drive {h_rec[k]*1e3:.0f} mm above {st_to.name}'s floor, across "
+              f"{side*1e3:.0f} mm at that height, then straight down from {clear_m*1e3:.0f} mm")
+        rec = dict(rec, t=np.asarray(rec["t"])[:k + 1], q=q[:k + 1])
+        return rec, (q_goal, p_h, R_h, h, p_over)
+
     def replay_transit(self, st_to):
         """Follow the recorded drive from the last station to st_to (sped up), then align."""
         import stations as stn  # noqa: WPS433
@@ -1808,7 +1844,15 @@ class SpaceMouseTeleop:
         n_ev = len(rail_path.events(rec))
         eff = self.replay_speed
         drop_to = None                            # the end: straight vertical line down onto the hover
-        if self.replay_smooth and self.replay_fit and self.vertical_entry:
+        clear = self.entry_clear.get(st_to.name)
+        if self.replay_smooth and self.replay_fit and clear and st_to.T_pre_grasp is not None:
+            # 2026-12-20 disk pick: the drive (R) ended 41 mm to the side, 12 mm above the floor, and slid in
+            # sideways — leave the drive where it is last >= clear above the grasp pose, cross over at that
+            # height to the point right above the hover, then straight down
+            got = self._entry_from_clear(rec, st_to, clear, rail_path)
+            if got is not None:
+                rec, drop_to = got
+        elif self.replay_smooth and self.replay_fit and self.vertical_entry:
             import path_smooth as psm  # noqa: WPS433
             vt = psm.vertical_tail(rec["q"], self.s.fk, self.s.up)
             ev_end = max((e["i_d"] for e in rail_path.events(rec)), default=-1)
@@ -1818,7 +1862,7 @@ class SpaceMouseTeleop:
                 q_top = self.s.ik_near(rec["q"][k], p_h + h * np.asarray(self.s.up, float), R_h)
                 if q_top is not None:
                     rec = dict(rec, t=np.asarray(rec["t"])[:k + 1], q=np.asarray(rec["q"])[:k + 1])
-                    drop_to = (q_top, p_h, R_h, h)
+                    drop_to = (q_top, p_h, R_h, h, None)
                     print(f"[teleop]   entry: the drive ends {h*1e3:.0f} mm right above {st_to.name}, then straight down")
         lev = self._transit_leveler()             # IMU ON while driving between stations, OFF at the station
         if lev is None and not self.transit_level:
@@ -1853,9 +1897,12 @@ class SpaceMouseTeleop:
         ok, msg = rail_path.replay(rec, self.rail, follow_smooth, follow_raw, self.s.hold, log=print)
         if ok and drop_to is not None:
             import visual_align as va  # noqa: WPS433
-            q_top, p_h, R_h, h = drop_to
+            q_top, p_h, R_h, h, p_over = drop_to
             self.s.hold(0.2)
-            ok = self.s.move_line(p_h, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
+            ok = True
+            if p_over is not None:                 # across at the clear height to right above the hover
+                ok = self.s.move_line(p_over, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
+            ok = ok and self.s.move_line(p_h, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
             msg = "" if ok else f"straight entry down onto {st_to.name} rejected"
         if lev is not None:
             corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
@@ -2031,8 +2078,9 @@ class SpaceMouseTeleop:
                 # disk lid: jaws together, in, then spread inside the lid; the gap before is restored afterwards
                 if self._gap_restore is None:
                     self._gap_restore = getattr(self.gripper, "gap_mm", None)
-                print(f"[cycle] {tag} {name}: closing the jaws fully on the way (inner grip)")
-                self.gripper.close_full()
+                print(f"[cycle] {tag} {name}: closing the jaws fully on the way, starting in "
+                      f"{self.inner_close_delay_s:.0f} s (inner grip)")
+                self.gripper.close_full(self.inner_close_delay_s)
             elif self._gap_restore is not None:
                 print(f"[cycle] {tag} {name}: jaws back to {self._gap_restore:.1f} mm on the way (after the inner grip)")
                 self.gripper.set_gap(self._gap_restore)
@@ -2598,8 +2646,13 @@ def _parse():
                     help="cycle picks gripped from inside (disk lid): jaws closed on the way there, after d open "
                          "--cycle-inner-mm; its place closes that much; the next pick gets the gap back. '' = off")
     ap.add_argument("--cycle-inner-mm", type=float, default=10.0)
+    ap.add_argument("--inner-close-delay", type=float, default=3.0,
+                    help="inner grip: start closing the jaws this many s after leaving the last station")
     ap.add_argument("--cycle-grip-mm", type=float, default=10.0,
                     help="cycle pick: close the jaws at most this much (stops on a part; nothing held = go on)")
+    ap.add_argument("--entry-clear", default="pick_29:30", metavar="STATION:MM[,...]",
+                    help="replayed drives enter these stations from at least MM above the grasp pose: across at "
+                         "that height, then straight down (disk pick caught on a sideways entry). '' = off")
     ap.add_argument("--hover-at", default="place_26:30", metavar="STATION:MM[,...]",
                     help="H at these stations puts the hover MM above the grasp pose (else --hover-mm; disk place). '' = off")
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
@@ -2868,7 +2921,14 @@ def main():
         tele.cycle_grip_mm = float(a.cycle_grip_mm)
         tele.cycle_grip_pct = float(a.cycle_grip_pct)
         tele.cycle_inner_mm = float(a.cycle_inner_mm)
+        tele.inner_close_delay_s = float(a.inner_close_delay)
         tele.inner_grip = {x.strip() for x in a.inner_grip.split(",") if x.strip()}
+        for item in filter(None, (x.strip() for x in a.entry_clear.split(","))):
+            try:
+                n, mm = item.split(":")
+                tele.entry_clear[n.strip()] = float(mm) * 1e-3
+            except ValueError:
+                print(f"[teleop] --entry-clear {item!r} ignored (STATION:MM)")
         for item in filter(None, (x.strip() for x in a.hover_at.split(","))):
             try:
                 n, mm = item.split(":")

@@ -515,7 +515,7 @@ def test_cycle(tmpdir):
         def open_by(self, mm, pct=None):
             calls.append(f"open_by {mm:.0f}")
             self.gap_mm += mm
-        def close_full(self):
+        def close_full(self, delay_s=0.0):
             calls.append("close_full")
             self.gap_mm = 0.0
         def set_gap(self, mm):
@@ -580,6 +580,28 @@ def test_cycle(tmpdir):
     qv = np.array([q_at(x) for x in pts])
     vt = psm.vertical_tail(qv, fk, np.array([0.0, 0.0, 1.0]))
     print(f"VERT   straight-down tail from sample {vt[0]} of {len(qv)}, {vt[1]*1e3:.1f} mm")
+    # entry with a minimum height (disk pick): the drive comes in low from the side → cut where it is last
+    # >= 30 mm above the grasp pose, across at that height, then straight down
+    import rail_path  # noqa: WPS433
+    upv = np.asarray(tele.s.up, float) / np.linalg.norm(tele.s.up)
+    side = np.cross(upv, [1.0, 0.0, 0.0] if abs(upv[0]) < 0.9 else [0.0, 1.0, 0.0])
+    side /= np.linalg.norm(side)
+    pg = P0
+    pts = [pg + 0.06 * side + upv * (0.05 - 0.002 * i) for i in range(20)]          # 50 → 12 mm high, 60 mm aside
+    pts += [pg + upv * 0.010]                                                       # then the hover (10 mm)
+    qe = np.array([q_at(x) for x in pts])
+    R_e, p_e = tele.s.fk(qe[-1])
+    T_app = np.eye(4)
+    T_app[:3, 3] = R_e.T @ (-0.010 * upv)
+    st_e = types.SimpleNamespace(name="pick_29", q_np=qe[-1], T_pre_grasp=T_app.tolist(), T_pre_grasp_np=T_app)
+    got = tele._entry_from_clear(dict(t=np.arange(len(qe)) * 0.1, q=qe), st_e, 0.03, rail_path)
+    assert got is not None
+    rc, (q_g, p_h, R_h, h, p_over) = got
+    pg = p_e - 0.010 * upv                                                          # the grasp pose (TCP frame)
+    hk = float((tele.s.fk(rc["q"][-1])[1] - pg) @ upv)
+    print(f"ENTRY  cut at sample {len(rc['q'])-1} of {len(qe)} ({hk*1e3:.0f} mm high), across to {h*1e3:.0f} mm above the hover, down")
+    assert hk >= 0.03 - 1e-3 and abs(h - 0.02) < 1e-3 and len(rc["q"]) == 11, (hk, h, len(rc["q"]))
+    assert abs(float((p_over - pg) @ upv) - 0.03) < 1e-3
     assert vt[0] == 10 and abs(vt[1] - 0.04) < 1e-3, vt
     assert psm.vertical_tail(qv[:12], fk, np.array([0.0, 0.0, 1.0])) is None
     # u at a --lift-up station: straight world up, nothing else

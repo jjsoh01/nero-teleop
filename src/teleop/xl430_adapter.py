@@ -129,10 +129,11 @@ class XL430TeleopGripper:
         self.is_open = True
         self._replace_pending(("move_by", (float(mm), pct)))
 
-    def close_full(self):
-        """Jaws together (free move; the output drops to the g output once there so they do not squeeze)."""
+    def close_full(self, delay_s=0.0):
+        """Jaws together (free move; the output drops to the g output once there so they do not squeeze).
+        delay_s: wait this long first (the cycle: the arm is still leaving the last jig, 2026-12-20)."""
         self.is_open = False
-        self._replace_pending(("close_full", ()))
+        self._replace_pending(("close_full", (float(delay_s),)))
 
     def set_gap(self, gap_mm):
         """Move to this gap (free move output)."""
@@ -216,6 +217,8 @@ class XL430TeleopGripper:
         elif cmd == "close_full":
             if not (g.cfg.is_calibrated() and g.cfg.gap_open_mm is not None):
                 raise RuntimeError("close_full needs the mm calibration (setcal --open-mm)")
+            if args and args[0] > 0:
+                self._stop.wait(args[0])
             g._holding = False
             g.set_output_limit(g.cfg.move_pwm_pct)
             g.set_gap_mm(g.cfg.gap_closed_mm)
