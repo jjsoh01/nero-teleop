@@ -84,7 +84,7 @@ class Demo:
         self.fwd_tool, self.up_tool = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
         self.transit_m, self.depth_guard = None, None               # over-the-top transit height; depth guard
         self.replay_speed = 3.0                                     # recorded drive replay (path_<a>_to_<b>.json)
-        self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 0.25, 0.5
+        self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 0.5, 1.0
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
         self.replay_fit = True                        # fit those ends onto the arm / the (re-taught) station
         self._at_station = None                                     # where the arm last arrived (for path lookup)
@@ -446,8 +446,8 @@ def main():
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0)
-    ap.add_argument("--replay-qdot", type=float, default=0.25)
-    ap.add_argument("--replay-qddot", type=float, default=0.5)
+    ap.add_argument("--replay-qdot", type=float, default=0.5)
+    ap.add_argument("--replay-qddot", type=float, default=1.0)
     ap.add_argument("--replay-slow-mm", type=float, default=50.0,
                     help="first / last mm of a replayed drive (out of / into the rack) as driven, slowly; 0 = off")
     ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] there")
