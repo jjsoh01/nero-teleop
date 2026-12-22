@@ -89,7 +89,7 @@ class Demo:
         self.replay_ease_s = 0.8
         self.rail_arm_paced = False
         self.du_v = 0.02                                            # d / u [m/s] (--du-speed)
-        self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
+        self.replay_slow_m, self.replay_slow_v = 0.05, 0.030   # first / last 50 mm of a drive as driven, <= 30 mm/s
         self.replay_fit = True                        # fit those ends onto the arm / the (re-taught) station
         self._at_station = None                                     # where the arm last arrived (for path lookup)
         self.rail = None                                            # rail_remote.RailRemote / RailLocal
@@ -461,7 +461,7 @@ def main():
     ap.add_argument("--replay-qddot", type=float, default=4.0)
     ap.add_argument("--replay-slow-mm", type=float, default=50.0,
                     help="first / last mm of a replayed drive (out of / into the rack) as driven, slowly; 0 = off")
-    ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] there")
+    ap.add_argument("--replay-slow-speed", type=float, default=30.0, help="TCP speed cap [mm/s] there (15 until 2026-12-22)")
     ap.add_argument("--replay-no-fit", action="store_true",
                     help="ROLLBACK: do not shift the drive's ends onto the arm / the re-taught station")
     ap.add_argument("--start-at", default=None, help="station the arm is at when the recipe starts (enables the recorded drive for the first 'return')")

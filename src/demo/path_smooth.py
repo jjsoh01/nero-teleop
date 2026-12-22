@@ -447,7 +447,7 @@ def follow_raw(streamer, t, q, rot_corr=None, log=print, tag="[path]", max_deg=5
     return streamer.follow_joint_path(q, t, speedup=1.0, qdot_max=1.0, log=log, rot_corr=rot_corr)[0]
 
 
-def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, a_slow=0.05,
+def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, a_slow=None,
                           slow_start=True, slow_end=True, rot_corr=None, log=print, tag="[path]",
                           q_start=None, q_goal=None, fit_max_deg=5.0, swing_max_deg=60.0, fill=False):
     """Replay one arm-only stretch of a recorded drive: the first / last zone_m (TCP distance from the
@@ -512,11 +512,13 @@ def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, 
         parts = [("slow", 0, len(q) - 1)]
     else:
         parts = ([("slow", 0, a)] if a > 0 else []) + [("smooth", a, b)] + ([("slow", b, len(q) - 1)] if b < len(q) - 1 else [])
+    # a_slow None: 0.05 m/s^2 at 15 mm/s, scaled with (v_slow / 15 mm/s)^2 — same profile, faster (2026-12-22)
+    a_s = a_slow if a_slow is not None else 0.05 * max(1.0, (v_slow / 0.015) ** 2)
     for kind, i, j in parts:
         if j <= i:
             continue
         if kind == "slow":
-            t_s, q_s = retime_cartesian(q[i:j + 1], fk, v_max=v_slow, a_max=a_slow, dt=streamer.dt)
+            t_s, q_s = retime_cartesian(q[i:j + 1], fk, v_max=v_slow, a_max=a_s, dt=streamer.dt)
             log(f"{tag}   {'leaving' if (i == 0 and slow_start) else 'entering'} slowly: {zone_m*1e3:.0f} mm as driven, "
                 f"<= {v_slow*1e3:.0f} mm/s ({t_s[-1]:.1f} s)")
             ok = run(q_s, t_s, 1.0, in_rack=True)

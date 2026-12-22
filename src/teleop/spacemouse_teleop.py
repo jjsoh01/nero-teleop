@@ -339,7 +339,7 @@ class SpaceMouseTeleop:
         self.replay_speed = 3.0                   # raw replay speed-up (only with replay_smooth = False)
         self.replay_smooth = True                 # replay the smoothed, re-timed version of the recorded drive
         self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 2.0, 4.0   # x2 on 2026-12-21, x2 twice more 12-22 (users: too slow)
-        self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
+        self.replay_slow_m, self.replay_slow_v = 0.05, 0.030   # drive's first / last 50 mm as driven, <= 30 mm/s (15 until 12-22)
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
         self.rail_arm_fast = True                 # arm moves during a rail move at the replay caps, then waits (2026-12-22)
@@ -1928,8 +1928,8 @@ class SpaceMouseTeleop:
             self.s.hold(0.2)
             ok = True
             if p_over is not None:                 # across at the clear height to right above the hover
-                ok = self.s.move_line(p_over, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
-            ok = ok and self.s.move_line(p_h, R_h, v=self.replay_slow_v, w=0.1, **va._acc_kw())
+                ok = self.s.move_line(p_over, R_h, v=self.replay_slow_v, w=0.1 * self._slow_k(), **va._acc_kw(self._slow_k() ** 2))
+            ok = ok and self.s.move_line(p_h, R_h, v=self.replay_slow_v, w=0.1 * self._slow_k(), **va._acc_kw(self._slow_k() ** 2))
             msg = "" if ok else f"straight entry down onto {st_to.name} rejected"
         if lev is not None:
             corr = math.degrees(float(np.linalg.norm(log_rot(self.level_ctrl.R_corr))))
@@ -1999,6 +1999,10 @@ class SpaceMouseTeleop:
         self._sync_target()
         print(f"[teleop] at the grasp pose of {st.name} (blind descent)" if ok else f"[teleop] descend rejected: {self.s.last_reject}")
         return bool(ok)
+
+    def _slow_k(self):
+        """--replay-slow-speed vs the 15 mm/s the rack-zone accelerations were tuned at (>= 1)."""
+        return max(1.0, self.replay_slow_v / 0.015)
 
     def _du_w(self):
         """d / u turn-rate cap [rad/s]: 0.1 at 10 mm/s, scaled with --du-speed."""
@@ -2665,7 +2669,8 @@ def _parse():
                     help="replayed drive: its first / last this many mm (TCP distance from the station, i.e. pulling out "
                          "of / going into the rack) follow your recorded path unsmoothed at --replay-slow-speed; 0 = off "
                          "(before 2026-12-18: smoothed and fast up to the station)")
-    ap.add_argument("--replay-slow-speed", type=float, default=15.0, help="TCP speed cap [mm/s] in that zone")
+    ap.add_argument("--replay-slow-speed", type=float, default=30.0,
+                    help="TCP speed cap [mm/s] in that zone (acceleration scaled to match; 15 until 2026-12-22)")
     ap.add_argument("--cycle", default="", metavar="'pick_30>place_2, pick_25>place_1'",
                     help="pick & place cycle for key C / the panel (pick>place pairs in order; tag ids work: 30>2)")
     ap.add_argument("--cycle-repeat", type=int, default=1, help="how many times C runs the whole cycle")
