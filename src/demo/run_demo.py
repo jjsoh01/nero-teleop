@@ -86,7 +86,7 @@ class Demo:
         self.replay_speed = 3.0                                     # recorded drive replay (path_<a>_to_<b>.json)
         self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 2.0, 4.0
         self.rail_arm_fast = True
-        self.replay_ease_s = 0.3
+        self.replay_ease_s = 0.8
         self.rail_arm_paced = False
         self.du_v = 0.02                                            # d / u [m/s] (--du-speed)
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
@@ -455,7 +455,7 @@ def main():
     ap.add_argument("--replay-tol-mm", type=float, default=15.0)
     ap.add_argument("--replay-qdot", type=float, default=2.0)
     ap.add_argument("--rail-arm-taught", action="store_true", help="arm at the taught pace while the rail moves")
-    ap.add_argument("--replay-ease", type=float, default=0.3, help="S-curve easing [s], 0 = trapezoid")
+    ap.add_argument("--replay-ease", type=float, default=0.8, help="S-curve easing [s], 0 = trapezoid")
     ap.add_argument("--du-speed", type=float, default=20.0, help="approach / retreat speed [mm/s] (10 before 2026-12-22)")
     ap.add_argument("--rail-arm-paced", action="store_true", help="arm's rail part stretched to its taught time")
     ap.add_argument("--replay-qddot", type=float, default=4.0)

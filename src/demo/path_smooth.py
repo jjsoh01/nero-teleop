@@ -141,7 +141,7 @@ def _gauss_smooth(q, sigma_samples):
 
 
 def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smooth_deg=6.0, min_wp_dq=0.02,
-                ease_s=0.0, min_duration=0.0, ease_dev_m=0.005):
+                ease_s=0.0, min_duration=0.0, ease_dev_m=0.010):
     """Robot-like version of a hand-driven joint recording that stays close to it:
     pauses removed → uniform resampling along the joint path → Gaussian low-pass
     (sigma = smooth_deg of joint-chord length; halved until the TCP stays within
@@ -151,7 +151,7 @@ def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smo
     rail move fills the rail's time instead of a burst and a stop). ease_s [s] (2026-12-22, user: the
     accelerations go "ta-da-dak"): the timed path is run through two moving averages of ease_s/2 (ends held),
     so the acceleration ramps (over ~ease_s/2) instead of jumping; never faster or harder than the
-    trapezoid; halved while it cuts a bend by more than ease_dev_m. The duration grows by about ease_s."""
+    trapezoid; halved while it cuts a bend by more than ease_dev_m (10 mm: the middle is free space). The duration grows by about ease_s."""
     t = np.asarray(t, float)
     q = np.asarray(q, float)
     n, nj = q.shape

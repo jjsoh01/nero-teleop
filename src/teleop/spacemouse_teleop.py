@@ -344,7 +344,7 @@ class SpaceMouseTeleop:
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
         self.rail_arm_fast = True                 # arm moves during a rail move at the replay caps, then waits (2026-12-22)
         self.rail_arm_paced = False               # --rail-arm-paced: arm's rail part stretched to the taught time
-        self.replay_ease_s = 0.3                  # S-curve easing of the smoothed drive (2026-12-22, 0 = trapezoid)
+        self.replay_ease_s = 0.8                  # S-curve easing of the smoothed drive (2026-12-22, 0 = trapezoid)
         self.entry_clear = {}                     # station → enter from at least this high above its grasp pose
         self.vertical_entry = True                # the drive's last straight-down part as an exact vertical line
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
@@ -2691,7 +2691,7 @@ def _parse():
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
-    ap.add_argument("--replay-ease", type=float, default=0.3,
+    ap.add_argument("--replay-ease", type=float, default=0.8,
                     help="smoothing: S-curve easing [s] of the smoothed middle (acceleration ramps instead of jumping, "
                          "+~this long per stretch; 0 = trapezoid as before 2026-12-22)")
     ap.add_argument("--rail-arm-paced", action="store_true",
