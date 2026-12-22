@@ -485,7 +485,7 @@ bash tools/env_check.sh                         # 아래 항목 확인
 `env_check.sh`가 보여주는 것(읽기만 함):
 - **CAN**: CAN 인터페이스마다 이름·드라이버·상태. USB 어댑터는 `driver=gs_usb`. Jetson 내장 CAN(`mttcan`)이 로드돼 있으면 USB 어댑터가 `can1`일 수 있다 → `CAN=can1 bash tools/start.sh ...`. `gs_usb kernel module: NOT FOUND`면 이 커널에 모듈이 없는 것(커널 모듈 빌드 필요). 수동: `ip -br link | grep can`, `ethtool -i can0`.
 - **D405**: `pyrealsense2`로 장치 이름·시리얼·펌웨어·**USB 타입**(3.x여야 1280×720 color+depth 가능). 수동: `~/venv/bin/python -c "import pyrealsense2 as rs; print([d.get_info(rs.camera_info.name) for d in rs.context().query_devices()])"`. PyPI에 aarch64용 `pyrealsense2` 휠이 있음(2.59.2 cp310 확인); 설치가 안 되는 Python/JetPack 조합이면 librealsense를 `-DBUILD_PYTHON_BINDINGS=ON`으로 소스 빌드.
-- **SpaceMouse**: 3Dconnexion hidraw 노드의 읽기/쓰기 권한(udev 규칙 + `plugdev`).
+- **SpaceMouse**: 3Dconnexion hidraw 노드의 읽기/쓰기 권한(udev 규칙 + `plugdev`). 없거나 안 잡혀도 텔레옵은 켜짐(2026-12-22): 경고만 내고 패널·키·사이클은 그대로, 0.5 s마다 다시 찾아서 나중에 꽂으면 바로 잡힘(`--calib-mouse`만 마우스 필수).
 - **그리퍼/IMU**: `/dev/serial/by-id/*ROBOTIS*`(OpenRB-150), `/dev/ttyUSB*`(WT901C) 권한(`dialout`). 레일 Uno는 `/dev/ttyACM0`.
 - **ArucoDetector**: `cv2.aruco.ArucoDetector`로 AprilTag 36h11 검출기 생성 가능 여부. 분산 모드에서 태그는 PC가 처리하므로 PC에서 `--pc`로 확인한다(Jetson에도 같은 opencv-contrib이 있으면 로컬 모드로 되돌릴 수 있음).
 

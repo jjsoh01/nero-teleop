@@ -9,7 +9,7 @@ AgileX Nero 7-DoF 팔을 SpaceMouse로 텔레옵하고, IMU 수평 유지 + Apri
 - IMU: WT901C, `--imu auto`로 스캔 (보통 `/dev/ttyUSB1`, 200 Hz). 툴에 옆으로 장착 → `k` 마운트 위저드로 `R_tool_imu` 추정.
 - 카메라: Intel D405 + AprilTag (15/24/32 mm 검은 변 자동 구분). 외부파라미터는 `c` 위저드.
 - 그리퍼: XL430/XM430 on OpenRB-150, `/dev/serial/by-id/*ROBOTIS*`. `/dev/ttyACM0`은 아두이노(우노/메가)라 거부함.
-- 입력: 3Dconnexion SpaceMouse (pyspacemouse, hidraw udev 규칙).
+- 입력: 3Dconnexion SpaceMouse (pyspacemouse, hidraw udev 규칙). 없어도 켜짐(2026-12-22 사용자: 마우스 없이도 켜지게) — `SpaceMouse(required=False)`가 경고만 내고 0.5 s마다 다시 열기(나중에 꽂으면 잡힘), `--calib-mouse`만 필수.
 - 레일: 아두이노 Uno(`/dev/ttyACM0`, 9600 baud, 펌웨어 "레일 지휘 v4"), 명령 `?`/`m`/`sw1~4`(SW4 = d 끝, 2026-12-08 추가)/`u,<초>`/`d,<초>`/`u,swN`/`d,swN`/`s`. 포트 열면 Uno 리셋됨. `tools/rail.py`로 제어.
 - 파이썬: `~/venv` (저장소의 `.venv` 심링크). `python3` 대신 `~/venv/bin/python`.
 

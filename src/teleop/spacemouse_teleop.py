@@ -157,17 +157,22 @@ class SpaceMouse:
 
     REOPEN_EVERY = 0.5
 
-    def __init__(self, device=None):
+    def __init__(self, device=None, required=True):
         import pyspacemouse  # noqa: WPS433
         self._psm, self._device_name = pyspacemouse, device
         self.dev = self._open()
-        if not self.dev:
-            raise RuntimeError("SpaceMouse not found (udev hidraw rule / cable?)")
         self.last_t = time.monotonic()
         self._last_dev_t = None
         self._lost_since = None
         self._next_reopen = 0.0
         self.n_reconnects = 0
+        if not self.dev:
+            if required:
+                raise RuntimeError("SpaceMouse not found (udev hidraw rule / cable?)")
+            # 2026-12-22 (user): start without it — panel / keys / cycle work; plugged in later it is picked up
+            print("[teleop] SpaceMouse not found — starting WITHOUT it (panel, keys and cycles work; "
+                  "re-opening every 0.5 s, plug it in any time)")
+            self._lost_since = time.monotonic()
 
     def _open(self):
         try:
@@ -2836,7 +2841,7 @@ def main():
         setup.set("tag_size_candidates_m", cands, "tag size candidates (CLI)")
     tag_size_map = dict(tag_sizes, default=tag_size, candidates=cands)
 
-    mouse = SyntheticMouse() if a.synthetic_mouse else SpaceMouse()
+    mouse = SyntheticMouse() if a.synthetic_mouse else SpaceMouse(required=bool(a.calib))
     if a.calib:
         calib_mouse(mouse, cfg)
         return
