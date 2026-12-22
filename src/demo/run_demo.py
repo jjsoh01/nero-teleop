@@ -88,6 +88,7 @@ class Demo:
         self.rail_arm_fast = True
         self.replay_ease_s = 0.3
         self.rail_arm_paced = False
+        self.du_v = 0.02                                            # d / u [m/s] (--du-speed)
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
         self.replay_fit = True                        # fit those ends onto the arm / the (re-taught) station
         self._at_station = None                                     # where the arm last arrived (for path lookup)
@@ -277,8 +278,8 @@ class Demo:
             self.log(f"[demo] align FAILED at {st.name}: {res.reason}")
         return res.ok
 
-    def approach(self, st, speed=0.01):
-        speed = min(speed, 0.01)                       # recipe "speed" may ask for more; 10 mm/s is the cap
+    def approach(self, st, speed=None):
+        speed = min(speed or self.du_v, self.du_v)     # recipe "speed" may ask for more; --du-speed is the cap
         if st.T_pre_grasp is None:
             self.log(f"[demo] {st.name} has no approach — skipping")
             return True
@@ -288,18 +289,18 @@ class Demo:
             self._set_leveling(False)
             return approach(self.plate_detector, self.plate_camera, self.s, self.T_tool_cam, st, speed, self.log)
         if getattr(st, "anchors_grasp", None) and self.detect is not None:
-            r = va.servo_descend(self.s, self.detect, st, self.T_tool_cam, v=min(speed, 0.01), w=0.1, log=self.log)
+            r = va.servo_descend(self.s, self.detect, st, self.T_tool_cam, v=speed, w=0.1 * speed / 0.01, log=self.log)
             self.log(f"[demo] {st.name} camera-guided descent: {r['steps']} steps, blind {r['blind_mm']:.0f} mm, "
                      f"final {r['final_mm']:.2f} mm / {r['final_deg']:.2f}°" + ("" if r["ok"] else f" — {r['reason']}"))
             self.report.append(dict(step="approach", station=st.name, ok=r["ok"], final_mm=r["final_mm"], blind_mm=r["blind_mm"]))
             return r["ok"]
-        return va.apply_relative(self.s, st.T_pre_grasp_np, v=speed, w=0.1)
+        return va.apply_relative(self.s, st.T_pre_grasp_np, v=speed, w=0.1 * speed / 0.01)
 
-    def retreat(self, st, speed=0.01):
-        speed = min(speed, 0.01)
+    def retreat(self, st, speed=None):
+        speed = min(speed or self.du_v, self.du_v)
         if st.T_pre_grasp is None:
             return True
-        return va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=speed, w=0.1)
+        return va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=speed, w=0.1 * speed / 0.01)
 
     def grip(self, action, settle=1.0):
         if self.gripper is None:
@@ -455,6 +456,7 @@ def main():
     ap.add_argument("--replay-qdot", type=float, default=2.0)
     ap.add_argument("--rail-arm-taught", action="store_true", help="arm at the taught pace while the rail moves")
     ap.add_argument("--replay-ease", type=float, default=0.3, help="S-curve easing [s], 0 = trapezoid")
+    ap.add_argument("--du-speed", type=float, default=20.0, help="approach / retreat speed [mm/s] (10 before 2026-12-22)")
     ap.add_argument("--rail-arm-paced", action="store_true", help="arm's rail part stretched to its taught time")
     ap.add_argument("--replay-qddot", type=float, default=4.0)
     ap.add_argument("--replay-slow-mm", type=float, default=50.0,
@@ -589,6 +591,7 @@ def main():
     demo.rail_arm_fast = not a.rail_arm_taught
     demo.replay_ease_s = a.replay_ease
     demo.rail_arm_paced = a.rail_arm_paced
+    demo.du_v = max(a.du_speed, 1.0) * 1e-3
     demo.replay_tol_m, demo.replay_qdot, demo.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
     demo.replay_slow_m, demo.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
     demo.replay_fit = not a.replay_no_fit

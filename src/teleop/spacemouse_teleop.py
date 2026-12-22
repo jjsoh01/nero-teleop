@@ -408,6 +408,7 @@ class SpaceMouseTeleop:
         self._pair_place, self._inner_place, self._gap_restore = {}, None, None                 # cycle pick: close at most this much (nothing held = go on)
         self.hover_at = {}                        # station → H re-teaches its hover this many m above the grasp pose
         self.lift_up = {}                         # station → u is a straight world-up lift of this many m only
+        self.du_v = 0.02                          # d / u speed [m/s] (--du-speed; 10 mm/s until 2026-12-22)
         self._t_step = time.monotonic()           # last 100 Hz cycle (older = the loop is inside a blocking move)
         self._busy_what = None                    # what that blocking move is (wizards)
         self._stations_cache, self._stations_t = [], 0.0
@@ -1974,7 +1975,7 @@ class SpaceMouseTeleop:
             print("[plate] at grasp pose" if ok else "[plate] grasp pose not reached")
             return bool(ok)
         if st.anchors_grasp and self.camera is not None:
-            r = va.servo_descend(self.s, self.detect_tags, st, self.T_tool_cam, v=0.01, w=0.1, log=lambda *m: None)
+            r = va.servo_descend(self.s, self.detect_tags, st, self.T_tool_cam, v=self.du_v, w=self._du_w(), log=lambda *m: None)
             self.s.hold(0.4)
             self._wizard_end()
             self._sync_target()
@@ -1987,12 +1988,16 @@ class SpaceMouseTeleop:
             near = (math.isfinite(r["final_mm"]) and r["final_mm"] < 1.5 and r["final_deg"] < 1.5
                     and not any(w in why for w in ("rejected", "E-STOP", "unavailable", "not seen", "lost")))
             return bool(r["ok"] or near)
-        ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=0.01, w=0.1)
+        ok = va.apply_relative(self.s, st.T_pre_grasp_np, v=self.du_v, w=self._du_w())
         self.s.hold(0.4)
         self._wizard_end()
         self._sync_target()
         print(f"[teleop] at the grasp pose of {st.name} (blind descent)" if ok else f"[teleop] descend rejected: {self.s.last_reject}")
         return bool(ok)
+
+    def _du_w(self):
+        """d / u turn-rate cap [rad/s]: 0.1 at 10 mm/s, scaled with --du-speed."""
+        return 0.1 * self.du_v / 0.01
 
     def lift(self, align=True):
         """u: back up from the grasp pose to the hover pose (inverse of the approach).
@@ -2009,8 +2014,8 @@ class SpaceMouseTeleop:
             # e.g. TIPBOX place (2026-12-18: the top touched on the way out): straight up only, no tag align
             self._wizard_begin(f"LIFT {st.name}: straight up {up_m*1e3:.0f} mm")
             self._freeze_level("leaving the jig")
-            ok = self.s.move_line(self.s.p + up_m * np.asarray(self.s.up, float), self.s.R.copy(), v=0.01, w=0.1,
-                                  **va._acc_kw())
+            ok = self.s.move_line(self.s.p + up_m * np.asarray(self.s.up, float), self.s.R.copy(), v=self.du_v,
+                                  w=self._du_w(), **va._acc_kw(va.du_acc_scale(self.du_v)))
             self.s.hold(0.3)
             self._wizard_end()
             self._sync_target()
@@ -2020,7 +2025,7 @@ class SpaceMouseTeleop:
         align = align and st.anchor is not None and self.camera is not None
         self._wizard_begin(f"LIFT back to the hover pose of {st.name}" + (" (then tag-aligned)" if align else ""))
         self._freeze_level("leaving the jig")
-        ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=0.01, w=0.1)
+        ok = va.apply_relative(self.s, inv_T(st.T_pre_grasp_np), v=self.du_v, w=self._du_w())
         self.s.hold(0.3)
         res = None
         if ok and align:
@@ -2676,6 +2681,8 @@ def _parse():
                          "that height, then straight down (disk pick caught on a sideways entry). '' = off")
     ap.add_argument("--hover-at", default="place_26:30", metavar="STATION:MM[,...]",
                     help="H at these stations puts the hover MM above the grasp pose (else --hover-mm; disk place). '' = off")
+    ap.add_argument("--du-speed", type=float, default=20.0, metavar="MM_S",
+                    help="d / u speed [mm/s] (acceleration scales with its square, same profile; 10 = before 2026-12-22)")
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
@@ -2949,6 +2956,7 @@ def main():
         tele.rail_arm_fast = not a.rail_arm_taught
         tele.replay_ease_s = a.replay_ease
         tele.rail_arm_paced = a.rail_arm_paced
+        tele.du_v = max(a.du_speed, 1.0) * 1e-3
         tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)

@@ -298,9 +298,15 @@ ALIGN_A_LIN = 0.05         # m/s^2 peak, per correction step (1 mm → 0.34 s, 1
 ALIGN_A_ANG = 0.5          # rad/s^2 peak (0.5 deg → 0.32 s, 2 deg → 0.64 s)
 SETTLE_MAX_S = 1.5         # look anyway after this long if the joints still creep
 
-def _acc_kw():
-    """move_tool kwargs for the acceleration cap (alignment steps, d's guided steps, blind d / u)."""
-    return dict(a=ALIGN_A_LIN, alpha=ALIGN_A_ANG) if SMOOTH else {}
+def _acc_kw(scale=1.0):
+    """move_tool kwargs for the acceleration cap (alignment steps, d's guided steps, blind d / u).
+    scale: d / u at k x 10 mm/s pass k^2 (same profile shape, k x faster; 2026-12-22)."""
+    return dict(a=ALIGN_A_LIN * scale, alpha=ALIGN_A_ANG * scale) if SMOOTH else {}
+
+
+def du_acc_scale(v):
+    """Acceleration scale for d / u at speed v [m/s]: (v / 10 mm/s)^2, never below 1."""
+    return max(1.0, (float(v) / 0.01) ** 2)
 
 
 MAX_STEP_M = 0.12          # a single camera correction larger than this is not a real pose error
@@ -453,7 +459,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
             rn = float(np.linalg.norm(rot))
             if rn > math.radians(0.5):
                 rot *= math.radians(0.5) / rn
-        if not streamer.move_tool(move, rot, v=v, w=w, **_acc_kw()):
+        if not streamer.move_tool(move, rot, v=v, w=w, **_acc_kw(du_acc_scale(v))):
             return dict(ok=False, steps=steps, blind_mm=blind * 1e3, final_mm=float("nan"), final_deg=float("nan"),
                         reason=f"move rejected: {streamer.last_reject}")
         streamer.hold(0.15)
@@ -473,7 +479,7 @@ def servo_descend(streamer, detect, station, T_tool_cam, step_m=0.005, gain=0.6,
 def apply_relative(streamer, T_rel_tool, v=0.03, w=0.2, gain=1.0):
     """Move the TCP by a stored relative transform (station tool frame)."""
     dp, rv = split(np.asarray(T_rel_tool, float))
-    return streamer.move_tool(gain * dp, gain * rv, v=v, w=w, **_acc_kw())
+    return streamer.move_tool(gain * dp, gain * rv, v=v, w=w, **_acc_kw(du_acc_scale(v)))
 
 
 __all__ = ["tcp_correction", "align", "apply_relative", "AlignResult", "exp_rot",
