@@ -87,6 +87,7 @@ class Demo:
         self.replay_smooth, self.replay_tol_m, self.replay_qdot, self.replay_qddot = True, 0.015, 2.0, 4.0
         self.rail_arm_fast = True
         self.replay_ease_s = 0.3
+        self.rail_arm_paced = False
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # first / last 50 mm of a drive as driven, <= 15 mm/s
         self.replay_fit = True                        # fit those ends onto the arm / the (re-taught) station
         self._at_station = None                                     # where the arm last arrived (for path lookup)
@@ -228,8 +229,8 @@ class Demo:
                 return self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=self.log)[0]
 
             def follow_raw(t, q):                         # while the rail runs
-                if self.replay_smooth and self.rail_arm_fast:   # smoothed, paced to the rail (2026-12-22)
-                    return follow_smooth(t, q, fill=True)
+                if self.replay_smooth and self.rail_arm_fast:   # replay caps, then wait (2026-12-22)
+                    return follow_smooth(t, q, fill=self.rail_arm_paced)
                 import path_smooth as psm  # noqa: WPS433      # as taught
                 return psm.follow_raw(self.s, t, q, log=self.log, tag="[demo]")
 
@@ -454,6 +455,7 @@ def main():
     ap.add_argument("--replay-qdot", type=float, default=2.0)
     ap.add_argument("--rail-arm-taught", action="store_true", help="arm at the taught pace while the rail moves")
     ap.add_argument("--replay-ease", type=float, default=0.3, help="S-curve easing [s], 0 = trapezoid")
+    ap.add_argument("--rail-arm-paced", action="store_true", help="arm's rail part stretched to its taught time")
     ap.add_argument("--replay-qddot", type=float, default=4.0)
     ap.add_argument("--replay-slow-mm", type=float, default=50.0,
                     help="first / last mm of a replayed drive (out of / into the rack) as driven, slowly; 0 = off")
@@ -586,6 +588,7 @@ def main():
     demo.replay_smooth = not a.replay_raw
     demo.rail_arm_fast = not a.rail_arm_taught
     demo.replay_ease_s = a.replay_ease
+    demo.rail_arm_paced = a.rail_arm_paced
     demo.replay_tol_m, demo.replay_qdot, demo.replay_qddot = a.replay_tol_mm * 1e-3, a.replay_qdot, a.replay_qddot
     demo.replay_slow_m, demo.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
     demo.replay_fit = not a.replay_no_fit
