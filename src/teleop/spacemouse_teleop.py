@@ -333,7 +333,7 @@ class SpaceMouseTeleop:
         self.yaw_lock_on_hold = True              # also while the IMU hold is on (rack: grasp, lift, lower)
         self.replay_speed = 3.0                   # raw replay speed-up (only with replay_smooth = False)
         self.replay_smooth = True                 # replay the smoothed, re-timed version of the recorded drive
-        self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 1.0, 2.0   # x2 on 2026-12-21, x2 again 12-22 (users: too slow)
+        self.replay_tol_m, self.replay_qdot, self.replay_qddot = 0.015, 2.0, 4.0   # x2 on 2026-12-21, x2 twice more 12-22 (users: too slow)
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
@@ -2641,8 +2641,8 @@ def _parse():
     ap.add_argument("--replay-speed", type=float, default=3.0, help="RAW replay speed-up (only with --replay-raw)")
     ap.add_argument("--replay-raw", action="store_true", help="replay the recorded drive as-is (sped up) instead of the smoothed version")
     ap.add_argument("--replay-tol-mm", type=float, default=15.0, help="smoothing: how far the replay may cut your path's wiggles [mm]")
-    ap.add_argument("--replay-qdot", type=float, default=1.0, help="smoothing: joint speed cap [rad/s] (0.25 until 2026-12-21, 0.5 until 12-22)")
-    ap.add_argument("--replay-qddot", type=float, default=2.0, help="smoothing: joint acceleration cap [rad/s^2] (0.5 until 2026-12-21, 1.0 until 12-22)")
+    ap.add_argument("--replay-qdot", type=float, default=2.0, help="smoothing: joint speed cap [rad/s] (0.25 until 2026-12-21, then 0.5, 1.0)")
+    ap.add_argument("--replay-qddot", type=float, default=4.0, help="smoothing: joint acceleration cap [rad/s^2] (0.5 until 2026-12-21, then 1.0, 2.0)")
     ap.add_argument("--replay-slow-mm", type=float, default=50.0,
                     help="replayed drive: its first / last this many mm (TCP distance from the station, i.e. pulling out "
                          "of / going into the rack) follow your recorded path unsmoothed at --replay-slow-speed; 0 = off "
