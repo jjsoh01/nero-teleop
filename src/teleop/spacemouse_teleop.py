@@ -337,6 +337,7 @@ class SpaceMouseTeleop:
         self.replay_slow_m, self.replay_slow_v = 0.05, 0.015   # drive's first / last 50 mm as driven, <= 15 mm/s
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
+        self.rail_arm_fast = True                 # arm moves during a rail move at the replay caps, then waits (2026-12-22)
         self.entry_clear = {}                     # station → enter from at least this high above its grasp pose
         self.vertical_entry = True                # the drive's last straight-down part as an exact vertical line
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
@@ -1901,9 +1902,12 @@ class SpaceMouseTeleop:
                 ok, eff = self.s.follow_joint_path(q, t, speedup=self.replay_speed, log=print, rot_corr=lev)
             return ok
 
-        def follow_raw(t, q):                      # while the rail runs: the taught motion at the taught pace
+        def follow_raw(t, q):                      # while the rail runs
+            if self.replay_smooth and self.rail_arm_fast:
+                # 2026-12-22 (user): the arm too at the replay caps — it is done early and waits for the rail
+                return follow_smooth(t, q)
             import path_smooth as psm  # noqa: WPS433
-            return psm.follow_raw(self.s, t, q, rot_corr=lev, log=print, tag="[teleop]")
+            return psm.follow_raw(self.s, t, q, rot_corr=lev, log=print, tag="[teleop]")   # taught pace
 
         self._wizard_begin(f"REPLAY {name_from} → {st_to.name}: {'smoothed' if self.replay_smooth else f'x{self.replay_speed:.0f}'} drive, "
                            f"recorded {rec['t'][-1]:.1f} s" + (f", {n_ev} rail move(s) at the taught points" if n_ev else ""))
@@ -2671,6 +2675,9 @@ def _parse():
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
+    ap.add_argument("--rail-arm-taught", action="store_true",
+                    help="while the rail moves inside a drive, the arm follows the taught motion at the TAUGHT pace "
+                         "(before 2026-12-22); default: at the replay caps, then it waits for the rail")
     ap.add_argument("--no-transit-level", action="store_true",
                     help="no IMU leveling while a recorded drive is replayed (the joints as recorded; test for wrist "
                          "nodding: the leveler trims in bursts wherever the drive is slow)")
@@ -2929,6 +2936,7 @@ def main():
         tele.replay_slow_m, tele.replay_slow_v = a.replay_slow_mm * 1e-3, a.replay_slow_speed * 1e-3
         tele.replay_fit = not a.replay_no_fit
         tele.transit_level = not a.no_transit_level
+        tele.rail_arm_fast = not a.rail_arm_taught
         tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)
