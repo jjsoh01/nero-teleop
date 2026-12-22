@@ -392,7 +392,23 @@ def test_replay_slow_ends():
     print(f"SLOWEND first {a} samples as driven: max {v.max()*1e3:.1f} mm/s, sideways while pulling out "
           f"{side*1e3:.2f} mm (smoothed throughout: {side_old*1e3:.1f} mm)")
     assert v.max() < 0.0155 and side < 2e-3, (v.max(), side)    # light low-pass rounds the 90 deg corner by ~1 mm
-    assert psm.follow_with_slow_ends(s, t, q, dict(tol_m=0.015, qdot_max=0.25, qddot_max=0.5), log=lambda *m: None)
+    # S-curve easing (2026-12-22): ends exact and at rest, never faster or harder than the trapezoid, jerk far lower;
+    # min_duration stretches the time law (the arm's part of a rail move paced to the rail)
+    t_a, q_a, i_a = psm.smooth_path(t, q, s.fk, tol_m=0.015, qdot_max=2.0, qddot_max=4.0)
+    t_e, q_e, i_e = psm.smooth_path(t, q, s.fk, tol_m=0.015, qdot_max=2.0, qddot_max=4.0, ease_s=0.3)
+    der = lambda x: np.diff(x, axis=0) / 0.01  # noqa: E731
+    va, ve = der(q_a), der(q_e)
+    aa, ae = der(va), der(ve)
+    ja, je = np.abs(der(aa)).max(), np.abs(der(ae)).max()
+    assert i_e["eased_s"] > 0 and np.allclose(q_e[0], q[0]) and np.allclose(q_e[-1], q[-1])
+    assert np.abs(ve[0]).max() < 1e-9 and np.abs(ve[-1]).max() < 1e-9
+    assert np.abs(ve).max() <= np.abs(va).max() + 1e-9 and np.abs(ae).max() <= np.abs(aa).max() + 1e-9
+    assert je < 0.2 * ja, (je, ja)
+    _, _, i_f = psm.smooth_path(t, q, s.fk, qdot_max=2.0, qddot_max=4.0, ease_s=0.3, min_duration=3 * i_a["duration_s"])
+    assert i_f["stretch"] > 1 and i_f["duration_s"] >= 3 * i_a["duration_s"] - 0.02, i_f
+    print(f"EASE   {i_a['duration_s']:.2f} s → {i_e['duration_s']:.2f} s, peak accel {np.abs(aa).max():.1f} → "
+          f"{np.abs(ae).max():.1f} rad/s^2, jerk {ja:.0f} → {je:.0f} rad/s^3; paced x{i_f['stretch']:.1f}")
+    assert psm.follow_with_slow_ends(s, t, q, dict(tol_m=0.015, qdot_max=0.25, qddot_max=0.5, ease_s=0.3), log=lambda *m: None)
     assert np.linalg.norm(s.p - pts[-1]) < 1e-3
     # encoder drift: the station was re-taught 2 deg away (H) → the drive's end lands on it, its far part is untouched
     goal = q[-1] + np.radians([2.0, -1.5, 1.0, 0, 1.0, 0, 0])

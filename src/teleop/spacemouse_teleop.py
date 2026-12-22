@@ -338,6 +338,7 @@ class SpaceMouseTeleop:
         self.replay_fit = True                    # fit those ends onto the arm / the (H re-taught) station
         self.transit_level = True                 # IMU leveling while a recorded drive is replayed (--no-transit-level)
         self.rail_arm_fast = True                 # arm moves during a rail move at the replay caps, then waits (2026-12-22)
+        self.replay_ease_s = 0.3                  # S-curve easing of the smoothed drive (2026-12-22, 0 = trapezoid)
         self.entry_clear = {}                     # station → enter from at least this high above its grasp pose
         self.vertical_entry = True                # the drive's last straight-down part as an exact vertical line
         self.plate_detector = self.plate_settings = self.plate_pick_id = None
@@ -1885,7 +1886,7 @@ class SpaceMouseTeleop:
         t_last = float(rec["t"][-1])
         seg = {"first": True}
 
-        def follow_smooth(t, q):
+        def follow_smooth(t, q, fill=False):
             nonlocal eff
             if self.replay_smooth:
                 import path_smooth as psm  # noqa: WPS433
@@ -1893,9 +1894,10 @@ class SpaceMouseTeleop:
                 first, last = seg["first"], abs(float(t[-1]) - t_last) < 1e-9
                 seg["first"] = False
                 ok = psm.follow_with_slow_ends(
-                    self.s, t, q, dict(tol_m=self.replay_tol_m, qdot_max=self.replay_qdot, qddot_max=self.replay_qddot),
+                    self.s, t, q, dict(tol_m=self.replay_tol_m, qdot_max=self.replay_qdot, qddot_max=self.replay_qddot,
+                                       ease_s=self.replay_ease_s),
                     zone_m=self.replay_slow_m, v_slow=self.replay_slow_v, slow_start=first, slow_end=last,
-                    rot_corr=lev, log=print, tag="[teleop]",
+                    rot_corr=lev, log=print, tag="[teleop]", fill=fill,
                     q_start=self.s.q_cmd.copy() if (first and self.replay_fit) else None,
                     q_goal=(drop_to[0] if drop_to is not None else st_to.q_np) if (last and self.replay_fit) else None)
             else:
@@ -1904,8 +1906,8 @@ class SpaceMouseTeleop:
 
         def follow_raw(t, q):                      # while the rail runs
             if self.replay_smooth and self.rail_arm_fast:
-                # 2026-12-22 (user): the arm too at the replay caps — it is done early and waits for the rail
-                return follow_smooth(t, q)
+                # 2026-12-22 (user): the arm too on the smoothed, eased path — paced to end with the rail
+                return follow_smooth(t, q, fill=True)
             import path_smooth as psm  # noqa: WPS433
             return psm.follow_raw(self.s, t, q, rot_corr=lev, log=print, tag="[teleop]")   # taught pace
 
@@ -2675,6 +2677,9 @@ def _parse():
     ap.add_argument("--lift-up", default="place_27:30", metavar="STATION:MM[,...]",
                     help="u at these stations is a straight world-up lift of MM only (no tag align; TIPBOX place "
                          "touched on the way out). '' = off")
+    ap.add_argument("--replay-ease", type=float, default=0.3,
+                    help="smoothing: S-curve easing [s] of the smoothed middle (acceleration ramps instead of jumping, "
+                         "+~this long per stretch; 0 = trapezoid as before 2026-12-22)")
     ap.add_argument("--rail-arm-taught", action="store_true",
                     help="while the rail moves inside a drive, the arm follows the taught motion at the TAUGHT pace "
                          "(before 2026-12-22); default: at the replay caps, then it waits for the rail")
@@ -2937,6 +2942,7 @@ def main():
         tele.replay_fit = not a.replay_no_fit
         tele.transit_level = not a.no_transit_level
         tele.rail_arm_fast = not a.rail_arm_taught
+        tele.replay_ease_s = a.replay_ease
         tele.vertical_entry = not a.no_vertical_entry
         tele.cycle_release_mm = float(a.cycle_release_mm)
         tele.cycle_grip_mm = float(a.cycle_grip_mm)

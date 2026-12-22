@@ -140,12 +140,18 @@ def _gauss_smooth(q, sigma_samples):
     return np.column_stack([np.convolve(pad[:, j], k, mode="valid") for j in range(q.shape[1])])
 
 
-def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smooth_deg=6.0, min_wp_dq=0.02):
+def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smooth_deg=6.0, min_wp_dq=0.02,
+                ease_s=0.0, min_duration=0.0, ease_dev_m=0.005):
     """Robot-like version of a hand-driven joint recording that stays close to it:
     pauses removed → uniform resampling along the joint path → Gaussian low-pass
     (sigma = smooth_deg of joint-chord length; halved until the TCP stays within
     tol_m of the demonstration) → trapezoidal speed profile under the joint
-    speed / acceleration caps. fk(q) -> (R, p). Returns (t_new, q_new, info)."""
+    speed / acceleration caps. fk(q) -> (R, p). Returns (t_new, q_new, info).
+    min_duration [s]: stretch the time law uniformly to at least this long (2026-12-22: the arm's part of a
+    rail move fills the rail's time instead of a burst and a stop). ease_s [s] (2026-12-22, user: the
+    accelerations go "ta-da-dak"): the timed path is run through two moving averages of ease_s/2 (ends held),
+    so the acceleration ramps (over ~ease_s/2) instead of jumping; never faster or harder than the
+    trapezoid; halved while it cuts a bend by more than ease_dev_m. The duration grows by about ease_s."""
     t = np.asarray(t, float)
     q = np.asarray(q, float)
     n, nj = q.shape
@@ -199,13 +205,47 @@ def smooth_path(t, q, fk, tol_m=0.015, qdot_max=1.0, qddot_max=2.0, dt=0.01, smo
         v[i] = min(v[i], math.sqrt(v[i + 1] ** 2 + 2 * a_path * ds))
     v_mid = np.maximum(0.5 * (v[1:] + v[:-1]), 1e-4)
     t_u = np.concatenate([[0.0], np.cumsum(ds / v_mid)])
+    stretch = 1.0
+    if min_duration > t_u[-1] > 0:
+        stretch = float(min_duration / t_u[-1])
+        t_u = t_u * stretch
     t_new = np.arange(0.0, t_u[-1] + dt, dt)
     s_new = np.interp(t_new, t_u, su2)
     q_new = np.column_stack([np.interp(s_new, su2, dense_u[:, j]) for j in range(nj)])
     q_new[0], q_new[-1] = q[0], q[-1]
+    eased = 0.0
+    tw = float(ease_s)
+    if tw >= 2 * dt and len(q_new) > 2:
+        p_ref = np.array([fk(qi)[1] for qi in q_new[::max(1, len(q_new) // 150)]])
+        while tw >= 2 * dt:
+            q_e = ease(q_new, tw, dt)
+            p_e = np.array([fk(qi)[1] for qi in q_e[::max(1, len(q_e) // 150)]])
+            if float(np.max(_dist_to_polyline(p_e, p_ref))) <= ease_dev_m:
+                q_new, eased = q_e, tw
+                break
+            tw /= 2.0
+        t_new = np.arange(len(q_new)) * dt
     info = dict(waypoints=int(len(dense)), max_dev_mm=dev * 1e3, duration_s=float(t_new[-1]),
-                raw_duration_s=float(t[-1] - t[0]), raw_points=int(n), sigma_deg=sigma_deg)
+                raw_duration_s=float(t[-1] - t[0]), raw_points=int(n), sigma_deg=sigma_deg,
+                eased_s=eased, stretch=stretch)
     return t_new, q_new, info
+
+
+def ease(q, tw, dt):
+    """Two moving averages of tw/2 [s] each over a path sampled every dt, both ends held (padded): the start
+    and end stay exactly where they were, at rest; speed and acceleration never exceed the input's; the
+    acceleration ramps instead of jumping. Longer by about tw."""
+    q = np.asarray(q, float)
+    k = max(int(round(0.5 * tw / dt)), 1)
+    if k < 2:
+        return q.copy()
+    out = q
+    w = np.ones(k) / k
+    for _ in range(2):
+        pad = np.vstack([np.repeat(out[:1], k, axis=0), out, np.repeat(out[-1:], k, axis=0)])
+        out = np.column_stack([np.convolve(pad[:, j], w, mode="valid") for j in range(q.shape[1])])
+    out[0], out[-1] = q[0], q[-1]
+    return out
 
 
 # ---- slow ends: leaving / entering a rack (2026-12-18) -------------------------------------
@@ -409,11 +449,13 @@ def follow_raw(streamer, t, q, rot_corr=None, log=print, tag="[path]", max_deg=5
 
 def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, a_slow=0.05,
                           slow_start=True, slow_end=True, rot_corr=None, log=print, tag="[path]",
-                          q_start=None, q_goal=None, fit_max_deg=5.0, swing_max_deg=60.0):
+                          q_start=None, q_goal=None, fit_max_deg=5.0, swing_max_deg=60.0, fill=False):
     """Replay one arm-only stretch of a recorded drive: the first / last zone_m (TCP distance from the
     stretch's start / end) as driven at <= v_slow, the middle smoothed (smooth_path(**smooth_kw)).
     q_start / q_goal (given only for the drive's first / last stretch, None = no fitting): fit those ends
     onto the arm / the (re-taught) station — encoder drift. zone_m <= 0 = smoothed throughout.
+    fill: the smoothed middle takes at least as long as it did when taught (the arm's part of a rail move:
+    it ends when the rail arrives instead of rushing and stopping to wait).
     Elbow (7-DoF, 2026-12-18): when the arm holds the tool with another elbow than the recording (a station
     re-taught after the puck's null-space drift moved the elbow; pick_31: 35 deg, not reachable by turning
     the elbow alone), the joints are NOT replayed (that swung the arm through the rack) — the recorded TOOL
@@ -479,9 +521,14 @@ def follow_with_slow_ends(streamer, t, q, smooth_kw, zone_m=0.05, v_slow=0.015, 
                 f"<= {v_slow*1e3:.0f} mm/s ({t_s[-1]:.1f} s)")
             ok = run(q_s, t_s, 1.0, in_rack=True)
         else:
-            t_r, q_r, info = smooth_path(t[i:j + 1], q[i:j + 1], fk, dt=streamer.dt, **smooth_kw)
+            kw = dict(smooth_kw)
+            if fill:
+                kw["min_duration"] = float(t[j] - t[i])
+            t_r, q_r, info = smooth_path(t[i:j + 1], q[i:j + 1], fk, dt=streamer.dt, **kw)
             log(f"{tag}   smoothed: {info['waypoints']} waypoints, {info['duration_s']:.1f} s "
-                f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path")
+                f"(recorded {info['raw_duration_s']:.1f} s), max {info['max_dev_mm']:.0f} mm off your path"
+                + (f", eased {info['eased_s']:.2f} s" if info.get("eased_s") else "")
+                + (f", paced to the rail x{info['stretch']:.1f}" if info.get("stretch", 1.0) > 1.0 else ""))
             ok = run(q_r, t_r, qdot * 1.05)
         if not ok:
             return False
